@@ -9,16 +9,19 @@ import type { Socket } from "socket.io-client";
 
 export interface StorageBackend {
   isSaved: (portal: Portal, elements: readonly ExcalidrawElement[]) => boolean;
+
   saveToStorageBackend: (
     portal: Portal,
     elements: readonly SyncableExcalidrawElement[],
     appState: AppState,
-  ) => Promise<any>;
+  ) => Promise<readonly ExcalidrawElement[] | false>;
+
   loadFromStorageBackend: (
     roomId: string,
     roomKey: string,
     socket: Socket | null,
   ) => Promise<readonly SyncableExcalidrawElement[] | null>;
+
   saveFilesToStorageBackend: ({
     prefix,
     files,
@@ -28,7 +31,11 @@ export interface StorageBackend {
       id: FileId;
       buffer: Uint8Array;
     }[];
-  }) => Promise<any>;
+  }) => Promise<{
+    savedFiles: FileId[];
+    erroredFiles: FileId[];
+  }>;
+
   loadFilesFromStorageBackend: (
     prefix: string,
     decryptionKey: string,
@@ -37,6 +44,7 @@ export interface StorageBackend {
     loadedFiles: BinaryFileData[];
     erroredFiles: Map<FileId, true>;
   }>;
+
   saveSceneForMigration: (
     id: string,
     name: string,
