@@ -118,7 +118,11 @@ test("denied loopback Share offers Close with the usual modal focus and Escape",
     expect(view.queryByText("Strict room access unavailable")).toBeNull();
     expect(opener).toHaveFocus();
 
-    fireEvent.keyDown(await checkShare(), { key: "Escape" });
+    opener.focus();
+    fireEvent.click(opener);
+    expect(view.getByText("Strict room access unavailable")).toBeVisible();
+    expect(view.getByRole("button", { name: "Close" })).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
     expect(view.queryByText("Strict room access unavailable")).toBeNull();
     expect(opener).toHaveFocus();
     expect(fetchSpy).not.toHaveBeenCalled();

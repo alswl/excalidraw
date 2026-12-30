@@ -270,22 +270,34 @@ const ShareDialogPicker = (props: ShareDialogProps) => {
   );
 };
 
+// Focus as the portal mounts so the first key reaches the modal.
+const focusClose = (button: HTMLButtonElement | null) => {
+  button?.focus();
+};
+
 const ShareDialogInner = (props: ShareDialogProps) => {
   const activeRoomLink = useAtomValue(activeRoomLinkAtom);
   const strictRoomStatus = useAtomValue(strictRoomStatusAtom);
   const [previousFocus] = useState(() => document.activeElement);
   const ended = strictRoomStatus === "ended";
+  const inactiveStrictRoom =
+    props.strictLoopback && (!props.collabAPI || strictRoomStatus !== "active");
   const { t } = useI18n();
 
   return (
-    <Dialog size="small" onCloseRequest={props.handleClose} title={false}>
+    <Dialog
+      size="small"
+      onCloseRequest={props.handleClose}
+      title={false}
+      autofocus={!inactiveStrictRoom}
+    >
       <div className="ShareDialog">
         {props.collabAPI && strictRoomStatus === "active" ? (
           <ActiveStrictRoomDialog
             collabAPI={props.collabAPI}
             handleClose={props.handleClose}
           />
-        ) : props.strictLoopback ? (
+        ) : inactiveStrictRoom ? (
           <>
             <h3 className="ShareDialog__active__header ShareDialog__picker__header">
               {t("labels.liveCollaboration").replace(/\./g, "")}
@@ -306,6 +318,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
               <FilledButton
                 size="large"
                 label={t("buttons.close")}
+                ref={focusClose}
                 onClick={() => {
                   if (previousFocus instanceof HTMLElement) {
                     previousFocus.focus();
