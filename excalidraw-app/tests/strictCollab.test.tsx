@@ -18,7 +18,8 @@ import ExcalidrawApp from "../App";
 import { appJotaiStore } from "../app-jotai";
 import { collabAPIAtom } from "../collab/Collab";
 import type { StrictAdmission } from "../collab/strict/protocol";
-import { patchLabel } from "../collab/strict/label";
+import { StrictProtocol } from "../collab/strict/protocol";
+import { planLabel } from "../collab/strict/label";
 import {
   clearPendingLabel,
   pendingLabelNotice,
@@ -56,9 +57,9 @@ test("explicit strict mode refuses an absent grant without joining a legacy link
 });
 
 test("editing a label preserves raw unknown fields and resources", () => {
-  const raw = `{"elements":[{"id":"node","type":"rectangle","x":0,"y":0,"width":80,"height":40,"boundElements":[{"id":"label","type":"text"}]}, {"id":"label","type":"text","containerId":"node","text":"Old","originalText":"Old","version":1,"fontSize":20,"unknown":{"exact":9007199254740993,"escaped":"a\\"{b}"}}],"files":{"p":{"future":9007199254740995}},"extension":[9007199254740997]}`;
+  const raw = `{"elements":[{"id":"node","type":"rectangle","x":0,"y":0,"width":80,"height":40,"version":1,"versionNonce":10,"boundElements":[{"id":"label","type":"text"}]}, {"id":"label","type":"text","containerId":"node","text":"Old","originalText":"Old","version":1,"versionNonce":11,"fontSize":20,"unknown":{"exact":9007199254740993,"escaped":"a\\"{b}"}}],"files":{"p":{"future":9007199254740995}},"extension":[9007199254740997]}`;
   const [container, previous] = JSON.parse(raw).elements;
-  const output = patchLabel(
+  const plan = planLabel(
     raw,
     "label",
     {
@@ -71,7 +72,8 @@ test("editing a label preserves raw unknown fields and resources", () => {
       height: 20,
     },
     container,
-  );
+  )!;
+  const output = plan.apply();
   expect(output).toContain('"exact":9007199254740993');
   expect(output).toContain('"files":{"p":{"future":9007199254740995}}');
   expect(output).toContain('"extension":[9007199254740997]');
@@ -83,8 +85,23 @@ test("editing a label preserves raw unknown fields and resources", () => {
     version: 2,
     unknown: previous.unknown,
   });
+  const rebased = plan.apply(
+    raw.replace("9007199254740995", "9007199254740999"),
+  );
+  expect(rebased).toContain('"files":{"p":{"future":9007199254740999}}');
+  expect(JSON.parse(rebased).elements[1]).toEqual(
+    JSON.parse(output).elements[1],
+  );
+  expect(() => plan.apply(raw.replace('"width":80', '"width":90'))).toThrow(
+    "dependencies changed",
+  );
   expect(() =>
-    patchLabel(
+    plan.apply(
+      raw.replace('"id":"node","type"', '"id":"node","isDeleted":true,"type"'),
+    ),
+  ).toThrow("dependencies changed");
+  expect(() =>
+    planLabel(
       raw,
       "label",
       {
@@ -252,6 +269,23 @@ test.skipIf(!cli || !coordinator)(
       });
       expect(grant.status).toBe(201);
       const { token: bearer } = await grant.json();
+      const peerTarget = "frontend-peer";
+      const peerEndpoint = `/agent/v1/rooms/${room}/browser/${peerTarget}`;
+      const peerGrant = await actualFetch(origin + peerEndpoint, {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${operator}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          epoch,
+          ttl_seconds: 60,
+          read: true,
+          write: true,
+        }),
+      });
+      expect(peerGrant.status).toBe(201);
+      const { token: peerBearer } = await peerGrant.json();
       let admission: StrictAdmission | undefined = {
         room,
         epoch,
@@ -274,9 +308,23 @@ test.skipIf(!cli || !coordinator)(
       let writeReplyGate: Promise<void> | undefined;
       let releaseWriteReply: () => void = () => {};
       let writeGate: Promise<void> | undefined;
+      let ticketGate: Promise<void> | undefined;
+      let releaseTicket: () => void = () => {};
       let releaseWrite: () => void = () => {};
       let writeRequest = "";
       let writeStatus: number | undefined;
+      const writerStatuses: number[] = [];
+      const writerPuts: Array<{
+        base_revision: number;
+        base_proposal: string;
+        commit: {
+          id: string;
+          digest: string;
+          revision: number;
+          sealed: string;
+          outcome: string;
+        };
+      }> = [];
       let releaseStaleProof: () => void = () => {};
       const staleProofGate = new Promise<void>((resolve) => {
         releaseStaleProof = resolve;
@@ -284,6 +332,12 @@ test.skipIf(!cli || !coordinator)(
       const staleProof = "PUT /applications/strict-fixture-superseded";
       let staleProofStatus: number | undefined;
       vi.stubGlobal("fetch", async (path: string, init: RequestInit) => {
+        if (path.startsWith(`${peerEndpoint}/`)) {
+          expect(new Headers(init.headers).get("Authorization")).toBe(
+            `Bearer ${peerBearer}`,
+          );
+          return actualFetch(origin + path, init);
+        }
         expect(path.startsWith(`${endpoint}/`)).toBe(true);
         expect(new Headers(init.headers).get("Authorization")).toBe(
           `Bearer ${bearer}`,
@@ -305,8 +359,13 @@ test.skipIf(!cli || !coordinator)(
         if (request === staleProof) {
           await staleProofGate;
         }
+        if (request === "GET /writes/head") {
+          await ticketGate;
+        }
         if (request === "PUT /writes") {
-          writeRequest = JSON.parse(init.body as string).commit.id;
+          const candidate = JSON.parse(init.body as string);
+          writerPuts.push(candidate);
+          writeRequest = candidate.commit.id;
           await writeGate;
         }
         const controller = transferableAbortController();
@@ -338,6 +397,7 @@ test.skipIf(!cli || !coordinator)(
         }
         if (request === "PUT /writes") {
           writeStatus = result.status;
+          writerStatuses.push(result.status);
           await writeReplyGate;
           if (dropWriteReply && result.ok) {
             await result.body?.cancel();
@@ -643,6 +703,93 @@ test.skipIf(!cli || !coordinator)(
           `Lost write reply recovered through the original request at revision ${recovered.revision}; no second PUT`,
         );
 
+        // A second named writer independently reads and submits against the
+        // same head while the mounted app's original PUT is held.
+        const peer = new StrictProtocol(
+          { room, epoch, key, bearer: peerBearer, target: peerTarget },
+          () => true,
+        );
+        const peerSignal = transferableAbortController().signal;
+        const peerHead = await peer.readWriteHead(peerSignal);
+        const peerElements = JSON.parse(peerHead.raw).elements;
+        const otherLabel = peerElements.find(
+          ({ id }: { id: string }) => id === endLabel,
+        );
+        const otherNode = peerElements.find(
+          ({ id }: { id: string }) => id === end,
+        );
+        const peerPlan = planLabel(
+          peerHead.raw,
+          endLabel,
+          {
+            ...otherLabel,
+            text: "Peer",
+            originalText: "Peer",
+          },
+          otherNode,
+        )!;
+        const peerIntent = await peer.createLabelIntent(peerPlan);
+        const peerCandidate = await peer.prepareLabel(
+          peerHead,
+          peerIntent,
+          peerPlan.apply(),
+        );
+
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        writeStatus = undefined;
+        editLabel("Joint");
+        await waitFor(() => expect(writerPuts).toHaveLength(3));
+        const initialAttempt = writerPuts[2];
+        expect(initialAttempt.base_revision).toBe(peerCandidate.base_revision);
+        expect(initialAttempt.base_proposal).toBe(peerCandidate.base_proposal);
+        expect(await peer.submitLabel(peerCandidate, peerSignal)).toBe(
+          "committed",
+        );
+        releaseWrite();
+        await waitFor(() => {
+          expect(writerPuts).toHaveLength(4);
+          expect(recoveredRequests).toContain(
+            `GET /writes/requests/${initialAttempt.commit.id}`,
+          );
+          expect(readPendingLabel()).toBeNull();
+        });
+        expect(writerStatuses.slice(-2)).toEqual([409, 201]);
+        const retry = writerPuts[3];
+        expect(retry.base_revision).toBe(initialAttempt.base_revision + 1);
+        expect(retry.commit).toMatchObject({
+          id: initialAttempt.commit.id,
+          digest: initialAttempt.commit.digest,
+        });
+        expect(retry.commit.sealed).not.toBe(initialAttempt.commit.sealed);
+        expect(retry.commit.outcome).not.toBe(initialAttempt.commit.outcome);
+        const disjoint = await command("scene", "list", ...auth);
+        expect(disjoint.revision).toBe(recovered.revision + 2);
+        const ownJoint = disjoint.document.elements.find(
+          ({ id }: { id: string }) => id === label,
+        );
+        expect(ownJoint.text).toBe("Joint");
+        expect(
+          disjoint.document.elements.find(
+            ({ id }: { id: string }) => id === endLabel,
+          ).text,
+        ).toBe("Peer");
+        const unedited = (result: typeof disjoint) =>
+          result.document.elements.filter(
+            ({ id }: { id: string }) => id !== label && id !== endLabel,
+          );
+        expect(unedited(disjoint)).toEqual(unedited(recovered));
+        expect(disjoint.document.files).toEqual(recovered.document.files);
+        await waitForProjectedLabel(ownJoint);
+        console.info(
+          `Two named writers committed distinct labels at revisions ${
+            disjoint.revision - 1
+          } and ${
+            disjoint.revision
+          }; original ID and digest recovered after dropping the rebased reply`,
+        );
+
         dropWriteReply = false;
         writeStatus = undefined;
         writeGate = new Promise<void>((resolve) => {
@@ -650,20 +797,48 @@ test.skipIf(!cli || !coordinator)(
         });
         editLabel("Stale");
         await waitFor(() =>
-          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(3),
+          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(5),
         );
-        const advanced = await appendNode("strict-fixture-writer-race", 240);
+        await writeFile(
+          input,
+          JSON.stringify({
+            protocol: 1,
+            id: "strict-fixture-writer-race",
+            expect: disjoint.tokens,
+            ops: [
+              { op: "set-text", id: label, text: "Later" },
+              {
+                op: "rectangle",
+                id: "extra",
+                x: 240,
+                y: 300,
+                width: 30,
+                height: 30,
+              },
+            ],
+          }),
+        );
+        const advanced = await command(
+          "scene",
+          "apply",
+          ...auth,
+          "--input",
+          input,
+          "--confirm",
+          "room",
+        );
         releaseWrite();
         await view.findByText(
-          "The strict room declined the label edit. Check the current scene.",
+          "The strict label dependencies changed. Check the current scene.",
         );
         expect(writeStatus).toBe(409);
         const final = await command("scene", "list", ...auth);
-        expect(final.revision).toBe(recovered.revision + 1);
+        expect(final.revision).toBe(disjoint.revision + 1);
+        expect(writerPuts).toHaveLength(5);
         expect(
           final.document.elements.find(({ id }: { id: string }) => id === label)
             .text,
-        ).toBe("Verify");
+        ).toBe("Later");
         expect(
           final.document.elements.some(
             ({ id }: { id: string }) => id === advanced.change.ids.extra,
@@ -672,7 +847,7 @@ test.skipIf(!cli || !coordinator)(
         expect(final.document.files).toEqual(beforeWrite.document.files);
         const inspected = await command("scene", "get", ...auth, "--id", label);
         expect(inspected.match.element).toMatchObject({
-          text: "Verify",
+          text: "Later",
           containerId: source,
         });
         const output = join(dir, "original.png");
@@ -710,7 +885,7 @@ test.skipIf(!cli || !coordinator)(
         });
         editLabel("Leave");
         await waitFor(() =>
-          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(4),
+          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(6),
         );
         act(() => appJotaiStore.get(collabAPIAtom)!.stopCollaboration());
         releaseWrite();
@@ -921,7 +1096,103 @@ test.skipIf(!cli || !coordinator)(
         console.info(
           "Reload remount reported only the pending ID; fresh admission authenticated the original receipt using GET and cleared that ID",
         );
+
+        const advanceUnrelated = async (id: string, x: number) => {
+          await writeFile(
+            input,
+            JSON.stringify({
+              protocol: 1,
+              id,
+              ops: [
+                {
+                  op: "rectangle",
+                  id: "extra",
+                  x,
+                  y: 360,
+                  width: 20,
+                  height: 20,
+                },
+              ],
+            }),
+          );
+          return command(
+            "scene",
+            "apply",
+            ...auth,
+            "--input",
+            input,
+            "--confirm",
+            "room",
+          );
+        };
+
+        const writesAtReadmission = writerPuts.length;
+        const trafficAtReadmission = traffic.length;
+        const beforePreflight = await command("scene", "list", ...auth);
+        ticketGate = new Promise<void>((resolve) => {
+          releaseTicket = resolve;
+        });
+        editLabel("Early");
+        await waitFor(() =>
+          expect(traffic.slice(trafficAtReadmission)).toContain(
+            "GET /writes/head",
+          ),
+        );
+        await advanceUnrelated("strict-preflight-advance", 140);
+        releaseTicket();
+        ticketGate = undefined;
+        await waitFor(() => {
+          expect(writerPuts).toHaveLength(writesAtReadmission + 1);
+          expect(readPendingLabel()).toBeNull();
+          expect(
+            window.h.elements.find(({ id }) => id === label),
+          ).toMatchObject({ text: "Early" });
+        });
+        expect(writerPuts[writesAtReadmission].base_revision).toBe(
+          beforePreflight.revision + 1,
+        );
+        const afterPreflight = await command("scene", "list", ...auth);
+        expect(afterPreflight.revision).toBe(beforePreflight.revision + 2);
+        console.info(
+          "An advance before the first PUT used the new head and sent exactly one PUT",
+        );
+
+        const authoritative = afterPreflight.document.elements.find(
+          ({ id }: { id: string }) => id === label,
+        );
+        await waitFor(() =>
+          expect(
+            window.h.elements.find(({ id }) => id === label)?.versionNonce,
+          ).toBe(authoritative.versionNonce),
+        );
+        const writesAtLimit = writerPuts.length;
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        editLabel("Limit");
+        await waitFor(() => expect(writerPuts).toHaveLength(writesAtLimit + 1));
+        await advanceUnrelated("strict-limit-first", 180);
+        const releaseFirst = releaseWrite;
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        releaseFirst();
+        await waitFor(() => expect(writerPuts).toHaveLength(writesAtLimit + 2));
+        await advanceUnrelated("strict-limit-second", 220);
+        releaseWrite();
+        await readmitted.findByText(
+          "The strict room declined the label edit. Check the current scene.",
+        );
+        expect(writerPuts).toHaveLength(writesAtLimit + 2);
+        expect(writerStatuses.slice(-2)).toEqual([409, 409]);
+        expect(readPendingLabel()).toBeNull();
+        const limited = await command("scene", "get", ...auth, "--id", label);
+        expect(limited.revision).toBe(afterPreflight.revision + 2);
+        expect(limited.match.element.text).toBe("Early");
+        console.info("A second HEAD_MOVED stopped the write with no third PUT");
       } finally {
+        releaseTicket();
+        releaseWrite();
         readmitted.unmount();
       }
     } finally {

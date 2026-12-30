@@ -17,6 +17,16 @@ type Commit = {
   proposal: string;
 };
 
+type WriteHead = {
+  revision: number;
+  proposal: string;
+  raw: string;
+  ticket: string;
+  expiresAt: number;
+};
+
+type LabelIntent = { id: string; digest: string; labelID: string };
+
 type WriteCandidate = {
   ticket: string;
   base_revision: number;
@@ -281,37 +291,52 @@ export class StrictProtocol {
     return encodeBase64(sealed);
   }
 
-  async prepareLabel(
-    base: { revision: number; proposal: string },
-    label: { id: string; originalText: string },
-    raw: string,
-    signal: AbortSignal,
-  ) {
+  async readWriteHead(signal: AbortSignal): Promise<WriteHead> {
     const head = await this.request("/writes/head", signal);
     if (!head.ok) {
-      await head.body?.cancel();
-      throw new StrictError("Strict room write authorization is unavailable.");
-    }
-    const { ticket, root }: { ticket: string; root: Root } = await readJSON(
-      head,
-    );
-    if (
-      root?.epoch !== this.epoch ||
-      root.revision !== base.revision ||
-      (await sha256(decodeBase64(root.sealed))) !== base.proposal
-    ) {
-      throw new StrictError(
-        "The strict head changed before the label could be saved.",
+      await rejectedResponse(
+        head,
+        "Strict room write authorization is unavailable.",
       );
     }
+    const {
+      ticket,
+      root,
+      expires_at: expiry,
+    }: { ticket: string; root: Root; expires_at: string } = await readJSON(
+      head,
+    );
+    const expiresAt = Date.parse(expiry);
     if (
+      root?.epoch !== this.epoch ||
+      !Number.isSafeInteger(root.revision + 1) ||
+      root.revision < 1 ||
       !/^[A-Za-z0-9_-]{43}$/.test(ticket) ||
-      !Number.isSafeInteger(root.revision + 1)
+      !Number.isFinite(expiresAt) ||
+      expiresAt <= Date.now()
     ) {
-      throw new StrictError("Invalid strict room write ticket.");
+      throw new StrictError("Invalid or expired strict room write ticket.");
     }
+    const sealed = decodeBase64(root.sealed);
+    const data = await this.open(this.context(root.revision), sealed).catch(
+      () => {
+        throw new StrictError("Strict room write head authentication failed.");
+      },
+    );
+    return {
+      revision: root.revision,
+      proposal: await sha256(sealed),
+      raw: decoder.decode(data),
+      ticket,
+      expiresAt,
+    };
+  }
+
+  async createLabelIntent(label: {
+    id: string;
+    originalText: string;
+  }): Promise<LabelIntent> {
     const id = crypto.randomUUID();
-    const revision = root.revision + 1;
     // Match the Go helper's typed browser-writer batch encoding.
     const intent = JSON.stringify({
       browser_writer: this.target,
@@ -334,20 +359,25 @@ export class StrictProtocol {
       ),
       (byte) => byte.toString(16).padStart(2, "0"),
     ).join("");
+    return { id, digest: intentDigest, labelID: label.id };
+  }
+
+  async prepareLabel(base: WriteHead, intent: LabelIntent, raw: string) {
+    const revision = base.revision + 1;
     const context = this.context(revision);
     const sealed = await this.seal(context, raw);
     const proposal = await sha256(decodeBase64(sealed));
     const outcome = await this.seal(
-      `${context}/outcome/${id}/${intentDigest}/${proposal}/browser-writer/${this.target}`,
-      JSON.stringify({ ids: {}, affected: [label.id] }),
+      `${context}/outcome/${intent.id}/${intent.digest}/${proposal}/browser-writer/${this.target}`,
+      JSON.stringify({ ids: {}, affected: [intent.labelID] }),
     );
     const candidate: WriteCandidate = {
-      ticket,
+      ticket: base.ticket,
       base_revision: base.revision,
       base_proposal: base.proposal,
       commit: {
-        id,
-        digest: intentDigest,
+        id: intent.id,
+        digest: intent.digest,
         epoch: this.epoch,
         revision,
         sealed,
@@ -384,14 +414,18 @@ export class StrictProtocol {
         : "unknown";
     }
     const { code } = await readJSON(response);
+    if (response.status === 409 && code === "HEAD_MOVED") {
+      return "head_moved";
+    }
     return [
-      "HEAD_MOVED",
       "UNSYNCED",
       "SESSION_EXPIRED",
       "ACCESS_DENIED",
       "INVALID_INPUT",
       "LIMIT_EXCEEDED",
-    ].includes(code)
+    ].includes(code) &&
+      response.status >= 400 &&
+      response.status < 500
       ? "rejected"
       : "unknown";
   }

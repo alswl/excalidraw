@@ -13,7 +13,7 @@ import type {
 } from "@excalidraw/excalidraw/types";
 import type { StrictProtocol } from "./protocol";
 import { decodeBase64, StrictError, StrictTransportError } from "./protocol";
-import { patchLabel } from "./label";
+import { planLabel } from "./label";
 import {
   clearPendingLabel,
   pendingLabelNotice,
@@ -348,53 +348,85 @@ export class StrictSession {
 
   private async saveLabel(base: ProtocolHead, label: ExcalidrawTextElement) {
     this.writing = true;
+    let reserved: string | undefined;
+    let unconfirmed = false;
     try {
       const container = this.editor
         .getSceneElementsIncludingDeleted()
         .find(({ id }) => id === label.containerId);
-      const raw = patchLabel(base.raw, label.id, label, container);
-      if (!raw) {
+      const plan = planLabel(base.raw, label.id, label, container);
+      if (!plan) {
         return;
       }
-      const candidate = await this.bounded((signal) =>
-        this.protocol.prepareLabel(base, label, raw, signal),
-      );
-      this.controller.signal.throwIfAborted();
-      if (!this.guardAddress()) {
-        return;
-      }
-      if (!reservePendingLabel(candidate.commit.id)) {
-        throw new StrictError(
-          "This label was not saved because the tab could not reserve its recovery ID.",
-        );
-      }
-      this.#pending = candidate;
-      const result = await this.bounded((signal) =>
-        this.protocol.submitLabel(candidate, signal),
-      ).catch(() => "unknown");
-      if (this.controller.signal.aborted) {
-        return;
-      }
-      if (result === "rejected") {
-        this.#pending = undefined;
-        clearPendingLabel(candidate.commit.id);
-        throw new StrictError(
-          "The strict room declined the label edit. Check the current scene.",
-        );
-      }
-      if (
-        result === "committed" ||
-        (!this.controller.signal.aborted &&
-          (await this.bounded((signal) =>
-            this.protocol.recoverLabel(candidate, signal),
-          ).catch(() => false)))
-      ) {
-        if (!this.controller.signal.aborted) {
-          this.#pending = undefined;
-          clearPendingLabel(candidate.commit.id);
+      const intent = await this.protocol.createLabelIntent(plan);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const head = await this.bounded(async (signal) => {
+          const fresh = await this.protocol.readWriteHead(signal);
+          if (fresh.revision > base.revision) {
+            await project(fresh.raw, signal);
+          }
+          return fresh;
+        });
+        const advanced = head.revision > base.revision;
+        if (
+          !advanced &&
+          (attempt !== 0 ||
+            head.revision !== base.revision ||
+            head.proposal !== base.proposal)
+        ) {
+          throw new StrictError(
+            "The strict room write head changed inconsistently.",
+          );
         }
-      } else {
-        throw new StrictError(pendingLabelNotice(candidate.commit.id));
+        const raw = plan.apply(advanced ? head.raw : undefined);
+        const candidate = await this.protocol.prepareLabel(head, intent, raw);
+        this.controller.signal.throwIfAborted();
+        if (!this.guardAddress()) {
+          return;
+        }
+        if (head.expiresAt <= Date.now()) {
+          throw new StrictError("The strict room write ticket expired.");
+        }
+        if (!reserved) {
+          if (!reservePendingLabel(intent.id)) {
+            throw new StrictError(
+              "This label was not saved because the tab could not reserve its recovery ID.",
+            );
+          }
+          reserved = intent.id;
+        }
+        this.#pending = candidate;
+        unconfirmed = true;
+        const result = await this.bounded((signal) =>
+          this.protocol.submitLabel(candidate, signal),
+        ).catch(() => "unknown");
+        if (this.controller.signal.aborted) {
+          return;
+        }
+        unconfirmed = result === "unknown";
+        // An already-advanced preflight spends the same retry allowance.
+        if (
+          result === "head_moved" &&
+          attempt === 0 &&
+          !advanced &&
+          head.expiresAt > Date.now()
+        ) {
+          continue;
+        }
+        if (result === "rejected" || result === "head_moved") {
+          throw new StrictError(
+            "The strict room declined the label edit. Check the current scene.",
+          );
+        }
+        if (result === "unknown") {
+          unconfirmed = !(await this.bounded((signal) =>
+            this.protocol.recoverLabel(candidate, signal),
+          ).catch(() => false));
+          if (unconfirmed) {
+            throw new StrictError(pendingLabelNotice(intent.id));
+          }
+        }
+        return;
       }
     } catch (error) {
       if (!this.controller.signal.aborted) {
@@ -405,6 +437,10 @@ export class StrictSession {
         );
       }
     } finally {
+      if (reserved && !unconfirmed && !this.controller.signal.aborted) {
+        this.#pending = undefined;
+        clearPendingLabel(reserved);
+      }
       this.writing = false;
       this.reproject = true;
     }

@@ -70,7 +70,7 @@ const labelLayout = [
   "verticalAlign",
 ] as const;
 
-export const patchLabel = (
+export const planLabel = (
   raw: string,
   id: string,
   edit: ExcalidrawTextElement,
@@ -167,9 +167,142 @@ export const patchLabel = (
     versionNonce: crypto.getRandomValues(new Uint32Array(1))[0] & 0x7fffffff,
     updated: Date.now(),
   };
+  return {
+    id,
+    originalText: edit.originalText,
+    apply: (latest?: string) => {
+      const next = latest ?? raw;
+      if (latest !== undefined) {
+        requireUnchangedDependencies(raw, latest, id, container.id);
+      }
+      const labelIndex =
+        latest === undefined ? index : findLabelIndex(latest, id);
+      return replaceLabelFields(next, labelIndex, changes);
+    },
+  };
+};
+
+type LabelFields = Record<string, string | number>;
+
+const findLabelIndex = (raw: string, id: string) =>
+  JSON.parse(raw).elements.findIndex(
+    (element: { id: string }) => element.id === id,
+  );
+
+const elementSpans = (raw: string) => {
   const root = spans(raw, 0, true);
-  const elements = spans(raw, root.values.get("elements")!.start, false);
-  const label = spans(raw, elements.values.get(String(index))!.start, true);
+  return spans(raw, root.values.get("elements")!.start, false).values;
+};
+
+type DependencyElement = {
+  id: string;
+  type: string;
+  version: number;
+  versionNonce: number;
+  isDeleted?: boolean;
+  containerId?: string;
+  boundElements?: { id: string; type: string }[];
+  startBinding?: { elementId: string };
+  endBinding?: { elementId: string };
+};
+
+const dependencyRecords = (raw: string, labelID: string, nodeID: string) => {
+  const all = new Map<string, { raw: string; element: DependencyElement }>();
+  for (const { start, end } of elementSpans(raw).values()) {
+    const record = raw.slice(start, end);
+    const element = JSON.parse(record) as DependencyElement;
+    if (typeof element?.id !== "string" || all.has(element.id)) {
+      throw new StrictError(
+        "The strict label dependencies could not be verified.",
+      );
+    }
+    all.set(element.id, { raw: record, element });
+  }
+
+  const records = new Map<string, string>();
+  const requireLive = (id: string) => {
+    const record = all.get(id);
+    if (
+      !record ||
+      record.element.isDeleted ||
+      !Number.isSafeInteger(record.element.version) ||
+      !Number.isSafeInteger(record.element.versionNonce)
+    ) {
+      throw new StrictError("The strict label dependencies changed.");
+    }
+    records.set(id, record.raw);
+    return record.element;
+  };
+  const label = requireLive(labelID);
+  const node = requireLive(nodeID);
+  if (label.containerId !== nodeID || !Array.isArray(node.boundElements)) {
+    throw new StrictError("The strict label dependencies changed.");
+  }
+
+  // A node label's layout uses its container, not an opposite endpoint
+  // or another node's label. Preserve and check incident arrows as records.
+  const known = new Map([[labelID, "text"]]);
+  for (const ref of node.boundElements) {
+    if (ref.id === labelID && ref.type === "text") {
+      continue;
+    }
+    if (ref.type !== "arrow" || known.has(ref.id)) {
+      throw new StrictError(
+        "The strict label dependencies could not be verified.",
+      );
+    }
+    const arrow = requireLive(ref.id);
+    if (
+      arrow.type !== "arrow" ||
+      (arrow.startBinding?.elementId !== nodeID &&
+        arrow.endBinding?.elementId !== nodeID)
+    ) {
+      throw new StrictError("The strict label dependencies changed.");
+    }
+    known.set(ref.id, "arrow");
+  }
+  for (const { element } of all.values()) {
+    if (
+      !element.isDeleted &&
+      (element.containerId === nodeID ||
+        element.startBinding?.elementId === nodeID ||
+        element.endBinding?.elementId === nodeID) &&
+      known.get(element.id) !== element.type
+    ) {
+      throw new StrictError("The strict label dependencies changed.");
+    }
+  }
+  return records;
+};
+
+const requireUnchangedDependencies = (
+  base: string,
+  latest: string,
+  labelID: string,
+  nodeID: string,
+) => {
+  const original = dependencyRecords(base, labelID, nodeID);
+  const current = dependencyRecords(latest, labelID, nodeID);
+  if (
+    original.size !== current.size ||
+    Array.from(original).some(([id, record]) => current.get(id) !== record)
+  ) {
+    throw new StrictError(
+      "The strict label dependencies changed. Check the current scene.",
+    );
+  }
+};
+
+const replaceLabelFields = (
+  raw: string,
+  labelIndex: number,
+  changes: LabelFields,
+) => {
+  const label = spans(
+    raw,
+    elementSpans(raw).get(String(labelIndex))!.start,
+    true,
+  );
   const missing: string[] = [];
   const replacements = [];
   for (const [field, value] of Object.entries(changes)) {
