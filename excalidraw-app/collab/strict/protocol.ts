@@ -103,7 +103,7 @@ export class StrictProtocol {
   private readonly epoch: string;
   private readonly target: string;
 
-  constructor(admission: StrictAdmission) {
+  constructor(admission: StrictAdmission, private guardAddress: () => boolean) {
     const { room, epoch, target, bearer, key } = admission;
     if (
       !roomID.test(room) ||
@@ -148,6 +148,12 @@ export class StrictProtocol {
   }
 
   private async request(suffix: string, signal: AbortSignal, body?: object) {
+    if (!this.guardAddress()) {
+      throw new StrictError(
+        "The strict room was closed after the address changed.",
+      );
+    }
+    signal.throwIfAborted();
     const response = await fetch(this.path + suffix, {
       method: body ? "PUT" : "GET",
       headers: {
@@ -188,20 +194,12 @@ export class StrictProtocol {
     }
     const sealed = decodeBase64(snapshot.root.sealed);
     const proposal = await sha256(sealed);
-    const data = await crypto.subtle
-      .decrypt(
-        {
-          name: "AES-GCM",
-          iv: sealed.slice(0, 12),
-          additionalData: encoder.encode(this.context(snapshot.root.revision)),
-          tagLength: 128,
-        },
-        await this.#key,
-        sealed.slice(12),
-      )
-      .catch(() => {
-        throw new StrictError("Strict room head authentication failed.");
-      });
+    const data = await this.open(
+      this.context(snapshot.root.revision),
+      sealed,
+    ).catch(() => {
+      throw new StrictError("Strict room head authentication failed.");
+    });
     let { commit, actor } = snapshot;
     if (!commit) {
       const actorResponse = await this.request(
@@ -248,6 +246,19 @@ export class StrictProtocol {
       proposal,
       provenance: commit && { commit, actor },
     };
+  }
+
+  private async open(context: string, sealed: Uint8Array) {
+    return crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: sealed.slice(0, 12),
+        additionalData: encoder.encode(context),
+        tagLength: 128,
+      },
+      await this.#key,
+      sealed.slice(12),
+    );
   }
 
   private async seal(context: string, plaintext: string) {
@@ -395,6 +406,41 @@ export class StrictProtocol {
       return false;
     }
     return this.matchesWrite(response, candidate);
+  }
+
+  // After reload only the request ID remains. A separately admitted
+  // writer can authenticate its original outcome without recreating a PUT.
+  async recoverStoredLabel(request: string, signal: AbortSignal) {
+    const response = await this.request(`/writes/requests/${request}`, signal);
+    if (!response.ok) {
+      await response.body?.cancel();
+      return false;
+    }
+    const { target, receipt, outcome } = await readJSON(response);
+    if (
+      target !== this.target ||
+      receipt?.id !== request ||
+      receipt.epoch !== this.epoch ||
+      !Number.isSafeInteger(receipt.revision) ||
+      receipt.revision <= 1 ||
+      !digest.test(receipt.digest) ||
+      !digest.test(receipt.proposal) ||
+      typeof outcome !== "string"
+    ) {
+      return false;
+    }
+    const context = `${this.context(receipt.revision)}/outcome/${request}/${
+      receipt.digest
+    }/${receipt.proposal}/browser-writer/${this.target}`;
+    const result = JSON.parse(
+      decoder.decode(await this.open(context, decodeBase64(outcome))),
+    );
+    return (
+      Array.isArray(result.affected) &&
+      result.affected.length === 1 &&
+      typeof result.affected[0] === "string" &&
+      result.affected[0].length > 0
+    );
   }
 
   async attest(

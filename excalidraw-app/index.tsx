@@ -35,6 +35,9 @@ const takeStrictAdmission = strictFixture
   : undefined;
 root.render(
   <StrictMode>
-    <ExcalidrawApp takeStrictAdmission={takeStrictAdmission} />
+    <ExcalidrawApp
+      takeStrictAdmission={takeStrictAdmission}
+      strictAddress={strictFixture ? window.location.href : undefined}
+    />
   </StrictMode>,
 );

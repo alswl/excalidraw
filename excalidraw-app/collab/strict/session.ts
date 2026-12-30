@@ -14,6 +14,12 @@ import type {
 import type { StrictProtocol } from "./protocol";
 import { decodeBase64, StrictError, StrictTransportError } from "./protocol";
 import { patchLabel } from "./label";
+import {
+  clearPendingLabel,
+  pendingLabelNotice,
+  readPendingLabel,
+  reservePendingLabel,
+} from "./pendingLabel";
 
 type ProtocolHead = Awaited<ReturnType<StrictProtocol["readHead"]>>;
 type RecordValue = Record<string, unknown>;
@@ -241,6 +247,7 @@ export class StrictSession {
   private reportedRevision?: number;
   #draft?: { id: string; base?: ProtocolHead };
   #pending?: Awaited<ReturnType<StrictProtocol["prepareLabel"]>>;
+  #restoredRequest = readPendingLabel();
   private writing = false;
   private reproject = false;
 
@@ -250,20 +257,25 @@ export class StrictSession {
     private onError: (message: string) => void,
     private onWriteError: (message: string) => void,
     private onWriteRecovered: (request: string) => void,
+    private guardAddress: () => boolean,
   ) {}
 
   start() {
+    if (this.#restoredRequest) {
+      this.onWriteError(pendingLabelNotice(this.#restoredRequest));
+    }
     void this.refresh();
   }
 
   stop() {
-    const request = this.#pending?.commit.id;
+    const request = this.#pending?.commit.id ?? this.#restoredRequest;
     this.controller.abort();
     clearTimeout(this.timer);
     this.#head = undefined;
     this.#projection = undefined;
     this.#draft = undefined;
     this.#pending = undefined;
+    this.#restoredRequest = null;
     return request;
   }
 
@@ -284,13 +296,10 @@ export class StrictSession {
       );
       return;
     }
-    if (this.#pending) {
+    const pending = this.#pending?.commit.id ?? this.#restoredRequest;
+    if (pending) {
       this.restoreVerifiedProjection();
-      this.onWriteError(
-        `Strict label result is unconfirmed for request ${
-          this.#pending.commit.id
-        }.`,
-      );
+      this.onWriteError(pendingLabelNotice(pending));
       return;
     }
     if (this.needsFreshHead) {
@@ -351,12 +360,24 @@ export class StrictSession {
         this.protocol.prepareLabel(base, label, raw, signal),
       );
       this.controller.signal.throwIfAborted();
+      if (!this.guardAddress()) {
+        return;
+      }
+      if (!reservePendingLabel(candidate.commit.id)) {
+        throw new StrictError(
+          "This label was not saved because the tab could not reserve its recovery ID.",
+        );
+      }
       this.#pending = candidate;
       const result = await this.bounded((signal) =>
         this.protocol.submitLabel(candidate, signal),
       ).catch(() => "unknown");
+      if (this.controller.signal.aborted) {
+        return;
+      }
       if (result === "rejected") {
         this.#pending = undefined;
+        clearPendingLabel(candidate.commit.id);
         throw new StrictError(
           "The strict room declined the label edit. Check the current scene.",
         );
@@ -368,11 +389,12 @@ export class StrictSession {
             this.protocol.recoverLabel(candidate, signal),
           ).catch(() => false)))
       ) {
-        this.#pending = undefined;
+        if (!this.controller.signal.aborted) {
+          this.#pending = undefined;
+          clearPendingLabel(candidate.commit.id);
+        }
       } else {
-        throw new StrictError(
-          `Strict label result is unconfirmed for request ${candidate.commit.id}.`,
-        );
+        throw new StrictError(pendingLabelNotice(candidate.commit.id));
       }
     } catch (error) {
       if (!this.controller.signal.aborted) {
@@ -423,7 +445,7 @@ export class StrictSession {
           await new Promise((resolve) => setTimeout(resolve, 16));
         }
         signal.throwIfAborted();
-        if (this.#draft || this.writing) {
+        if (!this.guardAddress() || this.#draft || this.writing) {
           return;
         }
         this.editor.addFiles(Array.from(files.values(), ({ file }) => file));
@@ -439,7 +461,7 @@ export class StrictSession {
           await new Promise((resolve) => setTimeout(resolve, 16));
         }
         signal.throwIfAborted();
-        if (this.#draft || this.writing) {
+        if (!this.guardAddress() || this.#draft || this.writing) {
           this.reproject = true;
           return;
         }
@@ -477,13 +499,18 @@ export class StrictSession {
       }
       this.needsFreshHead = false;
       const pending = this.#pending;
-      if (
-        pending &&
-        (await this.protocol.recoverLabel(pending, signal).catch(() => false))
-      ) {
-        if (!this.controller.signal.aborted) {
+      const restored = this.#restoredRequest;
+      const request = pending?.commit.id ?? restored;
+      if (request) {
+        const recovered = await (pending
+          ? this.protocol.recoverLabel(pending, signal)
+          : this.protocol.recoverStoredLabel(request, signal)
+        ).catch(() => false);
+        if (recovered && !this.controller.signal.aborted) {
           this.#pending = undefined;
-          this.onWriteRecovered(pending.commit.id);
+          this.#restoredRequest = null;
+          clearPendingLabel(request);
+          this.onWriteRecovered(request);
         }
       }
     } catch (error) {
@@ -501,9 +528,7 @@ export class StrictSession {
             ? error.message
             : "Strict room verification failed.";
         this.onError(
-          request
-            ? `${message} Strict label result is unconfirmed for request ${request}.`
-            : message,
+          request ? `${message} ${pendingLabelNotice(request)}` : message,
         );
       }
     } finally {

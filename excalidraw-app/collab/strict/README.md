@@ -8,7 +8,9 @@ The existing editor text submit can save a nonempty label on an existing unrotat
 
 A rejected head triggers a refresh without retrying the write. A second label submitted during a write is declined explicitly and the editor restores the last verified projection. A lost or invalid reply triggers a read-only lookup in the original writer namespace. While its result remains unknown, the adapter reports the request ID, blocks writes, and checks that same request on subsequent verified polls.
 
-After initialization, a temporary transport failure keeps the last verified scene and files. Recovery requires a fresh authenticated head. Authorization and integrity failures close the session. A failed attestation is never resent from the cached scene. Leaving aborts in-flight work and clears the room scene, files and history. Explicit leave reports any pending request as unconfirmed. A strict failure does not open a legacy room.
+After initialization, a temporary transport failure keeps the last verified scene and files. Recovery requires a fresh authenticated head. Authorization and integrity failures close the session. A failed attestation is never resent from the cached scene. A page address change or leave stops the strict session and clears the scene, files and history. The adapter checks the original address immediately before every request, including when the address has changed and the navigation event has yet to run. A new fragment does not open another room from the active strict page. A write already accepted by the coordinator can retain its original outcome.
+
+The tab stores one random pending label request ID in session storage before attempting the PUT. If the tab cannot reserve that ID, the write is declined. Reload without a new admission displays the ID with the existing error dialog and makes no room requests. A fresh writer admission can authenticate the same request's saved outcome by GET. A verified decision clears the record. The tab stores no authorization, ticket, canvas, or file data for recovery, and recovery never repeats the PUT.
 
 ## Loopback verification
 

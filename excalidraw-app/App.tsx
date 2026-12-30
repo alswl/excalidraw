@@ -1,4 +1,8 @@
 import polyfill from "@excalidraw/excalidraw/polyfill";
+import {
+  pendingLabelNotice,
+  readPendingLabel,
+} from "./collab/strict/pendingLabel";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { trackEvent } from "@excalidraw/excalidraw/analytics";
 import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
@@ -329,11 +333,25 @@ const initializeScene = async (opts: {
 };
 
 type AppProps = {
+  strictAddress?: string;
   takeStrictAdmission?: import("./collab/strict/protocol").TakeStrictAdmission;
 };
 
-const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
-  const [errorMessage, setErrorMessage] = useState("");
+const ExcalidrawWrapper = ({
+  takeStrictAdmission,
+  strictAddress,
+}: AppProps) => {
+  const initialAddress = useRef(strictAddress ?? window.location.href);
+  const [recoveryRequest] = useState(() =>
+    !takeStrictAdmission &&
+    import.meta.env.DEV &&
+    ["127.0.0.1", "localhost", "[::1]"].includes(location.hostname)
+      ? readPendingLabel()
+      : null,
+  );
+  const [errorMessage, setErrorMessage] = useState(
+    recoveryRequest ? pendingLabelNotice(recoveryRequest) : "",
+  );
   const isCollabDisabled = isRunningInIframe();
 
   const { editorTheme, appTheme, setAppTheme } = useHandleAppTheme();
@@ -367,7 +385,11 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
   const [, setShareDialogState] = useAtom(shareDialogStateAtom);
   const [collabAPI] = useAtom(collabAPIAtom);
   const [isCollaborating] = useAtomWithInitialValue(isCollaboratingAtom, () => {
-    return !takeStrictAdmission && isCollaborationLink(window.location.href);
+    return (
+      !takeStrictAdmission &&
+      !recoveryRequest &&
+      isCollaborationLink(window.location.href)
+    );
   });
   const collabError = useAtomValue(collabErrorIndicatorAtom);
 
@@ -400,7 +422,7 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
       return;
     }
 
-    if (takeStrictAdmission) {
+    if (takeStrictAdmission || recoveryRequest) {
       initialStatePromiseRef.current.promise.resolve(null);
       collabAPI?.startStrict();
       return;
@@ -610,10 +632,11 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
     excalidrawAPI,
     setLangCode,
     takeStrictAdmission,
+    recoveryRequest,
   ]);
 
   useEffect(() => {
-    if (takeStrictAdmission) {
+    if (takeStrictAdmission || recoveryRequest) {
       return;
     }
     const unloadHandler = (event: BeforeUnloadEvent) => {
@@ -632,14 +655,14 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
     return () => {
       window.removeEventListener(EVENT.BEFORE_UNLOAD, unloadHandler);
     };
-  }, [excalidrawAPI, takeStrictAdmission]);
+  }, [excalidrawAPI, takeStrictAdmission, recoveryRequest]);
 
   const onChange = (
     elements: readonly OrderedExcalidrawElement[],
     appState: AppState,
     files: BinaryFiles,
   ) => {
-    if (takeStrictAdmission) {
+    if (takeStrictAdmission || recoveryRequest) {
       return;
     }
     if (collabAPI?.isCollaborating()) {
@@ -943,6 +966,7 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
           <Collab
             excalidrawAPI={excalidrawAPI}
             takeStrictAdmission={takeStrictAdmission}
+            strictAddress={initialAddress.current}
           />
         )}
 

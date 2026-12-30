@@ -19,6 +19,11 @@ import { appJotaiStore } from "../app-jotai";
 import { collabAPIAtom } from "../collab/Collab";
 import type { StrictAdmission } from "../collab/strict/protocol";
 import { patchLabel } from "../collab/strict/label";
+import {
+  clearPendingLabel,
+  pendingLabelNotice,
+  readPendingLabel,
+} from "../collab/strict/pendingLabel";
 
 const run = promisify(execFile);
 const actualFetch = globalThis.fetch;
@@ -26,6 +31,10 @@ const png =
   "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAAAAACcgYFdAAAAEUlEQVR4nGNg4GVgF2HgkwYAAQ4AUk1OUloAAAAASUVORK5CYII=";
 
 afterEach(() => {
+  const pending = readPendingLabel();
+  if (pending) {
+    clearPendingLabel(pending);
+  }
   vi.unstubAllGlobals();
   window.history.replaceState({}, "", "/");
 });
@@ -340,6 +349,24 @@ test.skipIf(!cli || !coordinator)(
         }
         return result;
       });
+      const mouse = new Pointer("mouse");
+      const beginLabelEdit = (text: string, elementID = label) => {
+        const textElement = window.h.elements.find(
+          ({ id }) => id === elementID,
+        )!;
+        mouse.doubleClickAt(
+          textElement.x + textElement.width / 2,
+          textElement.y + textElement.height / 2,
+        );
+        const editor = document.querySelector<HTMLTextAreaElement>(
+          ".excalidraw-textEditorContainer > textarea",
+        );
+        expect(editor).not.toBeNull();
+        fireEvent.change(editor!, { target: { value: text } });
+        return editor!;
+      };
+      const editLabel = (text: string, elementID = label) =>
+        Keyboard.exitTextEditor(beginLabelEdit(text, elementID));
       const view = await render(
         <ExcalidrawApp
           takeStrictAdmission={() => {
@@ -512,22 +539,6 @@ test.skipIf(!cli || !coordinator)(
           "Go CLI request status exit=6 UNCONFIRMED; superseded evidence HTTP 409",
         );
 
-        const mouse = new Pointer("mouse");
-        const editLabel = (text: string, elementID = label) => {
-          const textElement = window.h.elements.find(
-            ({ id }) => id === elementID,
-          )!;
-          mouse.doubleClickAt(
-            textElement.x + textElement.width / 2,
-            textElement.y + textElement.height / 2,
-          );
-          const editor = document.querySelector<HTMLTextAreaElement>(
-            ".excalidraw-textEditorContainer > textarea",
-          );
-          expect(editor).not.toBeNull();
-          fireEvent.change(editor!, { target: { value: text } });
-          Keyboard.exitTextEditor(editor!);
-        };
         const beforeWrite = await command("scene", "list", ...auth);
         writeReplyGate = new Promise<void>((resolve) => {
           releaseWriteReply = resolve;
@@ -715,6 +726,9 @@ test.skipIf(!cli || !coordinator)(
         const left = await command("scene", "list", ...auth);
         expect(left.revision).toBe(final.revision);
         expect(left.document).toEqual(final.document);
+        expect(readPendingLabel()).toBe(writeRequest);
+        // The fixture proved this gated write never reached the coordinator.
+        clearPendingLabel(writeRequest);
         console.info(
           "Leaving cancelled the gated write with no retry or room revision change",
         );
@@ -771,6 +785,144 @@ test.skipIf(!cli || !coordinator)(
         );
       } finally {
         integrity.unmount();
+      }
+      mismatchEpoch = false;
+      writeGate = undefined;
+      const mountWriter = () =>
+        render(
+          <ExcalidrawApp
+            takeStrictAdmission={() => ({ room, epoch, bearer, target, key })}
+          />,
+        );
+      const otherRoom = "/#room=other-synthetic-room,abcdefghijklmnopqrstuv";
+      const switching = await mountWriter();
+      const beforeSwitch = await command("scene", "list", ...auth);
+      try {
+        await waitFor(() =>
+          expect(window.h.elements.some(({ id }) => id === label)).toBe(true),
+        );
+        const editor = beginLabelEdit("Wrong");
+        const writesBeforeSwitch = traffic.filter(
+          (request) => request === "PUT /writes",
+        ).length;
+        // pushState deliberately changes the address without firing hashchange.
+        // The synchronous submit guard must stop the write itself.
+        window.history.pushState({}, "", otherRoom);
+        Keyboard.exitTextEditor(editor);
+        await switching.findByText(
+          "The strict room was closed after the page address changed.",
+        );
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        expect(window.h.app.imageCache.size).toBe(0);
+        expect(
+          traffic.filter((request) => request === "PUT /writes"),
+        ).toHaveLength(writesBeforeSwitch);
+        const switched = await command("scene", "list", ...auth);
+        expect(switched.revision).toBe(beforeSwitch.revision);
+        expect(switched.document).toEqual(beforeSwitch.document);
+        expect(readPendingLabel()).toBeNull();
+        console.info(
+          "Same-task hash change stopped the strict room before another PUT; CLI head and PNG preserved",
+        );
+      } finally {
+        switching.unmount();
+        window.history.replaceState({}, "", "/");
+      }
+
+      const hashEvent = await mountWriter();
+      try {
+        await waitFor(() =>
+          expect(window.h.elements.some(({ id }) => id === label)).toBe(true),
+        );
+        act(() => {
+          window.location.hash = otherRoom.slice(1);
+        });
+        await hashEvent.findByText(
+          "The strict room was closed after the page address changed.",
+        );
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        expect(window.h.app.imageCache.size).toBe(0);
+      } finally {
+        hashEvent.unmount();
+        window.history.replaceState({}, "", "/");
+      }
+
+      const fromReloadMount = traffic.length;
+      const reloading = await mountWriter();
+      let interruptedRequest = "";
+      const putsBeforeReload = traffic.filter(
+        (request) => request === "PUT /writes",
+      ).length;
+      const storageBeforeReload = Object.entries(window.sessionStorage);
+      try {
+        await waitFor(() =>
+          expect(window.h.elements.some(({ id }) => id === label)).toBe(true),
+        );
+        writeStatus = undefined;
+        writeReplyGate = new Promise<void>((resolve) => {
+          releaseWriteReply = resolve;
+        });
+        await waitFor(() =>
+          expect(traffic.slice(fromReloadMount)).toContain(
+            "PUT /applications/strict-fixture-writer-race",
+          ),
+        );
+        editLabel("Fresh");
+        await waitFor(() => expect(writeStatus).toBe(201));
+        interruptedRequest = writeRequest;
+        expect(readPendingLabel()).toBe(interruptedRequest);
+        expect(
+          Object.entries(window.sessionStorage).filter(
+            ([key]) =>
+              !storageBeforeReload.some(([existing]) => key === existing),
+          ),
+        ).toEqual([["excalidraw.strict.pending-label", interruptedRequest]]);
+        const committed = await command("scene", "get", ...auth, "--id", label);
+        expect(committed.revision).toBe(beforeSwitch.revision + 1);
+        expect(committed.match.element.text).toBe("Fresh");
+        act(() => window.dispatchEvent(new Event("pagehide")));
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        expect(window.h.app.imageCache.size).toBe(0);
+        expect(readPendingLabel()).toBe(interruptedRequest);
+      } finally {
+        reloading.unmount();
+        releaseWriteReply();
+        writeReplyGate = undefined;
+      }
+      const afterPageHide = traffic.length;
+      window.history.replaceState({}, "", otherRoom);
+      const withoutGrant = await render(<ExcalidrawApp />);
+      try {
+        await withoutGrant.findByText(pendingLabelNotice(interruptedRequest));
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        expect(traffic).toHaveLength(afterPageHide);
+      } finally {
+        withoutGrant.unmount();
+        window.history.replaceState({}, "", "/");
+      }
+      const readmitted = await mountWriter();
+      try {
+        await waitFor(() => {
+          expect(readPendingLabel()).toBeNull();
+          expect(recoveredRequests).toContain(
+            `GET /writes/requests/${interruptedRequest}`,
+          );
+          expect(
+            window.h.elements.find(({ id }) => id === label),
+          ).toMatchObject({ text: "Fresh" });
+        });
+        expect(
+          traffic.filter((request) => request === "PUT /writes"),
+        ).toHaveLength(putsBeforeReload + 1);
+        console.info(
+          "Reload remount reported only the pending ID; fresh admission authenticated the original receipt using GET and cleared that ID",
+        );
+      } finally {
+        readmitted.unmount();
       }
     } finally {
       server.kill();

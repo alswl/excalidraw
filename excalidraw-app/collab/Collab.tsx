@@ -88,6 +88,7 @@ import type {
 import type { TakeStrictAdmission } from "./strict/protocol";
 import { StrictProtocol } from "./strict/protocol";
 import { StrictSession } from "./strict/session";
+import { pendingLabelNotice } from "./strict/pendingLabel";
 
 export const collabAPIAtom = atom<CollabAPI | null>(null);
 export const isCollaboratingAtom = atom(false);
@@ -124,6 +125,7 @@ export interface CollabAPI {
 interface CollabProps {
   excalidrawAPI: ExcalidrawImperativeAPI;
   takeStrictAdmission?: TakeStrictAdmission;
+  strictAddress: string;
 }
 
 class Collab extends PureComponent<CollabProps, CollabState> {
@@ -211,6 +213,11 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   private onUmmount: (() => void) | null = null;
 
   componentDidMount() {
+    if (this.props.takeStrictAdmission) {
+      window.addEventListener(EVENT.HASHCHANGE, this.guardStrictAddress);
+      window.addEventListener("popstate", this.guardStrictAddress);
+      window.addEventListener("pagehide", this.onStrictPageHide);
+    }
     window.addEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
     window.addEventListener("online", this.onOfflineStatusToggle);
     window.addEventListener("offline", this.onOfflineStatusToggle);
@@ -266,6 +273,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   componentWillUnmount() {
     if (this.props.takeStrictAdmission) {
+      window.removeEventListener(EVENT.HASHCHANGE, this.guardStrictAddress);
+      window.removeEventListener("popstate", this.guardStrictAddress);
+      window.removeEventListener("pagehide", this.onStrictPageHide);
       this.stopStrict();
       if (appJotaiStore.get(collabAPIAtom)?.startStrict === this.startStrict) {
         appJotaiStore.set(collabAPIAtom, null);
@@ -373,13 +383,19 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       return;
     }
     this.#strictStarted = true;
+    if (!this.guardStrictAddress()) {
+      this.setErrorDialog(
+        "The strict room was closed after the page address changed.",
+      );
+      return;
+    }
     try {
       const admission = this.props.takeStrictAdmission();
       if (!admission) {
         throw new Error();
       }
       this.#strictSession = new StrictSession(
-        new StrictProtocol(admission),
+        new StrictProtocol(admission, this.guardStrictAddress),
         this.excalidrawAPI,
         (message) => {
           this.stopStrict();
@@ -388,12 +404,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         this.setErrorDialog,
         (request) => {
           this.setState((state) =>
-            state.errorMessage ===
-            `Strict label result is unconfirmed for request ${request}.`
+            state.errorMessage === pendingLabelNotice(request)
               ? { errorMessage: null }
               : null,
           );
         },
+        this.guardStrictAddress,
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
@@ -402,11 +418,28 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     }
   };
 
-  onStrictTextEdit = (event: TextEditEvent) => {
-    this.#strictSession?.onTextEdit(event);
+  private guardStrictAddress = () => {
+    if (window.location.href === this.props.strictAddress) {
+      return true;
+    }
+    if (this.#strictSession) {
+      this.stopStrict(
+        true,
+        "The strict room was closed after the page address changed.",
+      );
+    }
+    return false;
   };
 
-  private stopStrict = (reportPending = false) => {
+  private onStrictPageHide = () => this.stopStrict(true);
+
+  onStrictTextEdit = (event: TextEditEvent) => {
+    if (this.#strictSession && this.guardStrictAddress()) {
+      this.#strictSession.onTextEdit(event);
+    }
+  };
+
+  private stopStrict = (reportPending = false, reason?: string) => {
     if (this.#strictSession) {
       const pending = this.#strictSession.stop();
       this.#strictSession = undefined;
@@ -414,10 +447,10 @@ class Collab extends PureComponent<CollabProps, CollabState> {
         resetLoadingState: true,
         resetFiles: true,
       });
-      if (reportPending && pending) {
-        this.setErrorDialog(
-          `Strict label result is unconfirmed for request ${pending}.`,
-        );
+      const notice =
+        reportPending && pending ? pendingLabelNotice(pending) : undefined;
+      if (reason || notice) {
+        this.setErrorDialog([reason, notice].filter(Boolean).join(" "));
       }
     }
     this.setIsCollaborating(false);
