@@ -4875,6 +4875,7 @@ class App extends React.Component<AppProps, AppState> {
       ]);
     };
 
+    this.props.onTextEdit?.({ phase: "start", id: element.id });
     textWysiwyg({
       id: element.id,
       canvas: this.canvas,
@@ -4943,6 +4944,10 @@ class App extends React.Component<AppProps, AppState> {
           setCursorForShape(this.interactiveCanvas, this.state);
         }
 
+        const submitted = this.scene.getElement(element.id);
+        if (submitted && isTextElement(submitted)) {
+          this.props.onTextEdit?.({ phase: "submit", element: submitted });
+        }
         this.focusContainer();
       }),
       element,

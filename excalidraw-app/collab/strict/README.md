@@ -1,10 +1,12 @@
-# Strict room observation
+# Strict room observation and label editing
 
-This slice joins an already provisioned synthetic strict room through the app's collaboration lifecycle. The app accepts a one-shot admission provider. The loopback Vite entry can take that admission from `window.__EXCALIDRAW_STRICT_ADMISSION__` before startup and removes it immediately. The declaration is available only in development on loopback. Admission contains `room`, `epoch`, `target`, the named target's `bearer`, and the room `key`. The page needs the `read` and `attest` scopes and a same-origin coordinator route. The fixture operator and Agent credentials stay outside the page. The relay's legacy room link and file storage are separate.
+This slice joins an already provisioned synthetic strict room through the app's collaboration lifecycle. The app accepts a one-shot admission provider. The loopback Vite entry can take that admission from `window.__EXCALIDRAW_STRICT_ADMISSION__` before startup and removes it immediately. The declaration is available only in development on loopback. Admission contains `room`, `epoch`, `target`, the named target's `bearer`, and the room `key`. The page needs the `read` and `attest` scopes and a same-origin coordinator route. Label saves also require an explicit `write` grant. The fixture operator and Agent credentials stay outside the page. The relay's legacy room link and file storage are separate.
 
 The adapter reads and authenticates the head before projecting it into the editor. The source document stays as authenticated text. The projection uses editor indices derived from the source order and retains the original element versions. This slice handles ordinary nodes, text, arrows and embedded PNGs. It checks the applied editor records and original PNG bytes before reporting the exact Agent commit. A head that advances before attestation remains unresolved. Application evidence covers editor state and verified resources. Screen rendering is verified separately.
 
-This slice does not send browser edits. Leaving clears the room scene, files and history and stops observation. A strict failure does not open a legacy room.
+The existing editor text submit can save a nonempty label on an existing unrotated, ungrouped, unframed rectangle, diamond or ellipse. The label must fit its existing container. The adapter keeps the authenticated edit-start head, requests a named-target write ticket for that exact head, and submits one CAS candidate. It replaces only the known label fields and keeps the original JSON for everything else, including opaque fields on the label, bindings and files. The browser verifies the receipt against the candidate and reprojects the authenticated room head. Other editor operations do not write to the room in this slice.
+
+A rejected head triggers a refresh without retrying the write. A lost or invalid reply triggers one read-only lookup in the writer's original request namespace. If the lookup cannot verify the receipt, the adapter reports the request ID and blocks further writes in that session. Leaving aborts in-flight work and clears the room scene, files and history. Explicit leave reports any pending request as unconfirmed. A strict failure does not open a legacy room.
 
 ## Loopback verification
 
@@ -22,4 +24,4 @@ NODE_OPTIONS=--no-experimental-webstorage \
 yarn test:typecheck
 ```
 
-The Node 26 option lets Vitest use jsdom's Web Storage. The integration suite mounts the real app, bridges its same-origin requests to the Go loopback listener, and uses Node Web Crypto. It stubs the raster decoder and checks bytes in the editor's actual file cache. Native browser image decode, screen rendering and browser label writeback require separate runs.
+The Node 26 option lets Vitest use jsdom's Web Storage. The integration suite mounts the real app, bridges its same-origin requests to the Go loopback listener, and uses Node Web Crypto. It stubs the raster decoder and checks bytes in the editor's actual file cache. The suite also edits the real textarea, checks the original PNG with the Go CLI, drops a successful write reply, and gates stale and cancelled writes. Native browser image decode, painting, and browser-engine execution of these protection paths require a separate run.

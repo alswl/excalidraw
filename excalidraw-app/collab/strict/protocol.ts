@@ -17,6 +17,13 @@ type Commit = {
   proposal: string;
 };
 
+type WriteCandidate = {
+  ticket: string;
+  base_revision: number;
+  base_proposal: string;
+  commit: Root & { id: string; digest: string; outcome: string };
+};
+
 type Snapshot = { root: Root; commit?: Commit; actor?: string };
 
 const roomID = /^[0-9a-f]{20}$/;
@@ -67,6 +74,7 @@ const readJSON = async (response: Response) => {
 export class StrictProtocol {
   #bearer: string;
   #key: Promise<CryptoKey>;
+  #intentKey: () => Promise<CryptoKey>;
   private readonly path: string;
   private readonly room: string;
   private readonly epoch: string;
@@ -88,24 +96,35 @@ export class StrictProtocol {
     this.target = target;
     this.#bearer = bearer;
     this.path = `/agent/v1/rooms/${room}/browser/${target}`;
-    this.#key = crypto.subtle.importKey(
-      "raw",
-      decodeBase64(key.replace(/-/g, "+").replace(/_/g, "/")),
-      "AES-GCM",
-      false,
-      ["encrypt", "decrypt"],
-    );
+    const bytes = decodeBase64(key.replace(/-/g, "+").replace(/_/g, "/"));
+    this.#key = crypto.subtle.importKey("raw", bytes, "AES-GCM", false, [
+      "encrypt",
+      "decrypt",
+    ]);
+    this.#intentKey = () =>
+      crypto.subtle
+        .importKey("raw", bytes, "HKDF", false, ["deriveKey"])
+        .then((keyMaterial) =>
+          crypto.subtle.deriveKey(
+            {
+              name: "HKDF",
+              hash: "SHA-256",
+              salt: new Uint8Array(),
+              info: encoder.encode(`agent-room/v1/intent/${room}/${epoch}`),
+            },
+            keyMaterial,
+            { name: "HMAC", hash: "SHA-256" },
+            false,
+            ["sign"],
+          ),
+        );
   }
 
   private context(revision: number) {
     return `agent-room/v1/${this.room}/${this.epoch}/${revision}`;
   }
 
-  private request(
-    suffix: string,
-    signal: AbortSignal,
-    body?: { commit: Commit; sealed: string },
-  ) {
+  private request(suffix: string, signal: AbortSignal, body?: object) {
     return fetch(this.path + suffix, {
       method: body ? "PUT" : "GET",
       headers: {
@@ -193,6 +212,153 @@ export class StrictProtocol {
     };
   }
 
+  private async seal(context: string, plaintext: string) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ciphertext = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv,
+          additionalData: encoder.encode(context),
+          tagLength: 128,
+        },
+        await this.#key,
+        encoder.encode(plaintext),
+      ),
+    );
+    const sealed = new Uint8Array(iv.length + ciphertext.length);
+    sealed.set(iv);
+    sealed.set(ciphertext, iv.length);
+    return encodeBase64(sealed);
+  }
+
+  async prepareLabel(
+    base: { revision: number; proposal: string },
+    label: { id: string; originalText: string },
+    raw: string,
+    signal: AbortSignal,
+  ) {
+    const head = await this.request("/writes/head", signal);
+    if (!head.ok) {
+      await head.body?.cancel();
+      throw new StrictError("Strict room write authorization is unavailable.");
+    }
+    const { ticket, root }: { ticket: string; root: Root } = await readJSON(
+      head,
+    );
+    if (
+      root?.epoch !== this.epoch ||
+      root.revision !== base.revision ||
+      (await sha256(decodeBase64(root.sealed))) !== base.proposal
+    ) {
+      throw new StrictError(
+        "The strict head changed before the label could be saved.",
+      );
+    }
+    if (
+      !/^[A-Za-z0-9_-]{43}$/.test(ticket) ||
+      !Number.isSafeInteger(root.revision + 1)
+    ) {
+      throw new StrictError("Invalid strict room write ticket.");
+    }
+    const id = crypto.randomUUID();
+    const revision = root.revision + 1;
+    // Match the Go helper's typed browser-writer batch encoding.
+    const intent = JSON.stringify({
+      browser_writer: this.target,
+      batch: {
+        protocol: 1,
+        id,
+        ops: [{ op: "set-text", id: label.id, text: label.originalText }],
+      },
+    }).replace(
+      /[<>&\u2028\u2029]/g,
+      (value) => `\\u${value.charCodeAt(0).toString(16).padStart(4, "0")}`,
+    );
+    const intentDigest = Array.from(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          "HMAC",
+          await this.#intentKey(),
+          encoder.encode(`${intent}\n`),
+        ),
+      ),
+      (byte) => byte.toString(16).padStart(2, "0"),
+    ).join("");
+    const context = this.context(revision);
+    const sealed = await this.seal(context, raw);
+    const proposal = await sha256(decodeBase64(sealed));
+    const outcome = await this.seal(
+      `${context}/outcome/${id}/${intentDigest}/${proposal}/browser-writer/${this.target}`,
+      JSON.stringify({ ids: {}, affected: [label.id] }),
+    );
+    const candidate: WriteCandidate = {
+      ticket,
+      base_revision: base.revision,
+      base_proposal: base.proposal,
+      commit: {
+        id,
+        digest: intentDigest,
+        epoch: this.epoch,
+        revision,
+        sealed,
+        outcome,
+      },
+    };
+    if (
+      encoder.encode(JSON.stringify(candidate)).byteLength > maxResponseBytes
+    ) {
+      throw new StrictError("Strict label write exceeds the size limit.");
+    }
+    return candidate;
+  }
+
+  private async matchesWrite(response: Response, candidate: WriteCandidate) {
+    const { target, receipt, outcome } = await readJSON(response);
+    const expected = candidate.commit;
+    return (
+      target === this.target &&
+      receipt?.id === expected.id &&
+      receipt.epoch === expected.epoch &&
+      receipt.revision === expected.revision &&
+      receipt.digest === expected.digest &&
+      outcome === expected.outcome &&
+      receipt.proposal === (await sha256(decodeBase64(expected.sealed)))
+    );
+  }
+
+  async submitLabel(candidate: WriteCandidate, signal: AbortSignal) {
+    const response = await this.request("/writes", signal, candidate);
+    if (response.ok) {
+      return (await this.matchesWrite(response, candidate))
+        ? "committed"
+        : "unknown";
+    }
+    const { code } = await readJSON(response);
+    return [
+      "HEAD_MOVED",
+      "UNSYNCED",
+      "SESSION_EXPIRED",
+      "ACCESS_DENIED",
+      "INVALID_INPUT",
+      "LIMIT_EXCEEDED",
+    ].includes(code)
+      ? "rejected"
+      : "unknown";
+  }
+
+  async recoverLabel(candidate: WriteCandidate, signal: AbortSignal) {
+    const response = await this.request(
+      `/writes/requests/${candidate.commit.id}`,
+      signal,
+    );
+    if (!response.ok) {
+      await response.body?.cancel();
+      return false;
+    }
+    return this.matchesWrite(response, candidate);
+  }
+
   async attest(
     provenance: NonNullable<
       Awaited<ReturnType<StrictProtocol["readHead"]>>["provenance"]
@@ -205,28 +371,15 @@ export class StrictProtocol {
     const context = `${this.context(commit.revision)}/browser-apply/${
       this.target
     }/${commit.id}/${commit.digest}/${commit.proposal}${suffix}`;
-    const iv = crypto.getRandomValues(new Uint8Array(12));
-    const ciphertext = new Uint8Array(
-      await crypto.subtle.encrypt(
-        {
-          name: "AES-GCM",
-          iv,
-          additionalData: encoder.encode(context),
-          tagLength: 128,
-        },
-        await this.#key,
-        encoder.encode(JSON.stringify({ scene: "applied", assets })),
-      ),
-    );
-    const sealed = new Uint8Array(iv.length + ciphertext.length);
-    sealed.set(iv);
-    sealed.set(ciphertext, iv.length);
     const path = actor
       ? `/actor-applications/${actor}/requests/${commit.id}`
       : `/applications/${commit.id}`;
     const result = await this.request(path, signal, {
       commit,
-      sealed: encodeBase64(sealed),
+      sealed: await this.seal(
+        context,
+        JSON.stringify({ scene: "applied", assets }),
+      ),
     });
     await result.body?.cancel();
     if (result.status === 409) {

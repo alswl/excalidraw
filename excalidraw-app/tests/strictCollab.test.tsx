@@ -1,17 +1,24 @@
-import { randomBytes, webcrypto } from "node:crypto";
+import { createHash, randomBytes, webcrypto } from "node:crypto";
 import { execFile, spawn } from "node:child_process";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify, transferableAbortController } from "node:util";
-import { act, render, waitFor } from "@excalidraw/excalidraw/tests/test-utils";
+import {
+  act,
+  fireEvent,
+  render,
+  waitFor,
+} from "@excalidraw/excalidraw/tests/test-utils";
+import { Keyboard, Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
 import { afterEach, expect, test, vi } from "vitest";
 
 import ExcalidrawApp from "../App";
 import { appJotaiStore } from "../app-jotai";
 import { collabAPIAtom } from "../collab/Collab";
 import type { StrictAdmission } from "../collab/strict/protocol";
+import { patchLabel } from "../collab/strict/label";
 
 const run = promisify(execFile);
 const actualFetch = globalThis.fetch;
@@ -37,6 +44,49 @@ test("explicit strict mode refuses an absent grant without joining a legacy link
   } finally {
     unmount();
   }
+});
+
+test("editing a label preserves raw unknown fields and resources", () => {
+  const raw = `{"elements":[{"id":"node","type":"rectangle","x":0,"y":0,"width":80,"height":40,"boundElements":[{"id":"label","type":"text"}]}, {"id":"label","type":"text","containerId":"node","text":"Old","originalText":"Old","version":1,"fontSize":20,"unknown":{"exact":9007199254740993,"escaped":"a\\"{b}"}}],"files":{"p":{"future":9007199254740995}},"extension":[9007199254740997]}`;
+  const [container, previous] = JSON.parse(raw).elements;
+  const output = patchLabel(
+    raw,
+    "label",
+    {
+      ...previous,
+      text: "New",
+      originalText: "New",
+      x: 10,
+      y: 10,
+      width: 50,
+      height: 20,
+    },
+    container,
+  );
+  expect(output).toContain('"exact":9007199254740993');
+  expect(output).toContain('"files":{"p":{"future":9007199254740995}}');
+  expect(output).toContain('"extension":[9007199254740997]');
+  expect(JSON.parse(output!).elements[0]).toEqual(container);
+  expect(JSON.parse(output!).elements[1]).toMatchObject({
+    text: "New",
+    originalText: "New",
+    containerId: "node",
+    version: 2,
+    unknown: previous.unknown,
+  });
+  expect(() =>
+    patchLabel(
+      raw,
+      "label",
+      {
+        ...previous,
+        text: "New",
+        originalText: "New",
+        fontSize: 30,
+      },
+      container,
+    ),
+  ).toThrow("Strict write supports existing labels on ordinary nodes.");
 });
 
 const cli = process.env.STRICT_GO_CLI_BIN;
@@ -67,7 +117,7 @@ test.skipIf(!cli || !coordinator)(
         ) ?? [];
       lines.close();
       expect(origin).toBeTruthy();
-      const privatePath = await actualFetch(origin + "/operator");
+      const privatePath = await actualFetch(`${origin}/operator`);
       expect(privatePath.status).toBe(404);
       await privatePath.body?.cancel();
       const command = async (...args: string[]) => {
@@ -187,6 +237,7 @@ test.skipIf(!cli || !coordinator)(
           ttl_seconds: 60,
           read: true,
           attest: true,
+          write: true,
         }),
       });
       expect(grant.status).toBe(201);
@@ -204,6 +255,11 @@ test.skipIf(!cli || !coordinator)(
       const decode = vi.fn(async () => ({ close() {} }));
       vi.stubGlobal("createImageBitmap", decode);
       const traffic: string[] = [];
+      let dropWriteReply = false;
+      let writeGate: Promise<void> | undefined;
+      let releaseWrite: () => void = () => {};
+      let writeRequest = "";
+      let writeStatus: number | undefined;
       let releaseStaleProof: () => void = () => {};
       const staleProofGate = new Promise<void>((resolve) => {
         releaseStaleProof = resolve;
@@ -220,6 +276,10 @@ test.skipIf(!cli || !coordinator)(
         if (request === staleProof) {
           await staleProofGate;
         }
+        if (request === "PUT /writes") {
+          writeRequest = JSON.parse(init.body as string).commit.id;
+          await writeGate;
+        }
         const controller = transferableAbortController();
         if (init.signal?.aborted) {
           controller.abort();
@@ -234,6 +294,13 @@ test.skipIf(!cli || !coordinator)(
         });
         if (request === staleProof) {
           staleProofStatus = result.status;
+        }
+        if (request === "PUT /writes") {
+          writeStatus = result.status;
+          if (dropWriteReply && result.ok) {
+            await result.body?.cancel();
+            throw new Error("Fixture dropped the committed write reply.");
+          }
         }
         return result;
       });
@@ -381,17 +448,164 @@ test.skipIf(!cli || !coordinator)(
           "Go CLI request status exit=6 UNCONFIRMED; superseded evidence HTTP 409",
         );
 
+        const mouse = new Pointer("mouse");
+        const editLabel = (text: string) => {
+          const textElement = window.h.elements.find(({ id }) => id === label)!;
+          mouse.doubleClickAt(
+            textElement.x + textElement.width / 2,
+            textElement.y + textElement.height / 2,
+          );
+          const editor = document.querySelector<HTMLTextAreaElement>(
+            ".excalidraw-textEditorContainer > textarea",
+          );
+          expect(editor).not.toBeNull();
+          fireEvent.change(editor!, { target: { value: text } });
+          Keyboard.exitTextEditor(editor!);
+        };
+        const beforeWrite = await command("scene", "list", ...auth);
+        editLabel("Review");
+        await waitFor(() => expect(writeStatus).toBe(201));
+        const firstWrite = await command("scene", "list", ...auth);
+        expect(firstWrite.revision).toBe(beforeWrite.revision + 1);
+        const labelRecord = firstWrite.document.elements.find(
+          ({ id }: { id: string }) => id === label,
+        );
+        expect(labelRecord).toMatchObject({
+          text: "Review",
+          originalText: "Review",
+          containerId: source,
+        });
+        const unrelated = (result: typeof beforeWrite) =>
+          result.document.elements.filter(
+            ({ id }: { id: string }) => id !== label,
+          );
+        expect(unrelated(firstWrite)).toEqual(unrelated(beforeWrite));
+        expect(firstWrite.document.files).toEqual(beforeWrite.document.files);
+        console.info(
+          `Browser label CAS HTTP 201; revision ${beforeWrite.revision} -> ${firstWrite.revision}; original records and files preserved`,
+        );
+
+        const waitForProjectedLabel = (record: { versionNonce: number }) =>
+          waitFor(() =>
+            expect(
+              window.h.elements.find(({ id }) => id === label)?.versionNonce,
+            ).toBe(record.versionNonce),
+          );
+        await waitForProjectedLabel(labelRecord);
+        dropWriteReply = true;
+        writeStatus = undefined;
+        editLabel("Verify");
+        await waitFor(() => {
+          expect(writeStatus).toBe(201);
+          expect(traffic).toContain(`GET /writes/requests/${writeRequest}`);
+        });
+        const recovered = await command("scene", "list", ...auth);
+        expect(recovered.revision).toBe(firstWrite.revision + 1);
+        const recoveredLabel = recovered.document.elements.find(
+          ({ id }: { id: string }) => id === label,
+        );
+        expect(recoveredLabel.text).toBe("Verify");
+        await waitForProjectedLabel(recoveredLabel);
+        expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(2);
+        expect(
+          traffic.filter((r) => r === `GET /writes/requests/${writeRequest}`),
+        ).toHaveLength(1);
+        console.info(
+          `Lost write reply recovered through the original request at revision ${recovered.revision}; no second PUT`,
+        );
+
+        dropWriteReply = false;
+        writeStatus = undefined;
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        editLabel("Stale");
+        await waitFor(() =>
+          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(3),
+        );
+        const advanced = await appendNode("strict-fixture-writer-race", 240);
+        releaseWrite();
+        await view.findByText(
+          "The strict room declined the label edit. Check the current scene.",
+        );
+        expect(writeStatus).toBe(409);
+        const final = await command("scene", "list", ...auth);
+        expect(final.revision).toBe(recovered.revision + 1);
+        expect(
+          final.document.elements.find(({ id }: { id: string }) => id === label)
+            .text,
+        ).toBe("Verify");
+        expect(
+          final.document.elements.some(
+            ({ id }: { id: string }) => id === advanced.change.ids.extra,
+          ),
+        ).toBe(true);
+        expect(final.document.files).toEqual(beforeWrite.document.files);
+        const inspected = await command("scene", "get", ...auth, "--id", label);
+        expect(inspected.match.element).toMatchObject({
+          text: "Verify",
+          containerId: source,
+        });
+        const output = join(dir, "original.png");
+        const original = await command(
+          "asset",
+          "get",
+          ...auth,
+          "--id",
+          "original-png",
+          "--output",
+          output,
+        );
+        const recoveredPng = await readFile(output);
+        expect(recoveredPng).toEqual(Buffer.from(png, "base64"));
+        expect(original.revision).toBe(final.revision);
+        console.info(
+          `Stale label PUT HTTP 409; Go CLI read label at revision ${
+            final.revision
+          } and original PNG ${createHash("sha256")
+            .update(recoveredPng)
+            .digest("hex")}`,
+        );
+
+        await waitFor(() =>
+          expect(
+            window.h.elements.some(
+              ({ id }) => id === advanced.change.ids.extra,
+            ),
+          ).toBe(true),
+        );
+        act(() => window.collab.setErrorDialog(null));
+        writeStatus = undefined;
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        editLabel("Leave");
+        await waitFor(() =>
+          expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(4),
+        );
         act(() => appJotaiStore.get(collabAPIAtom)!.stopCollaboration());
+        releaseWrite();
+        await view.findByText(
+          `Strict label result is unconfirmed for request ${writeRequest}.`,
+        );
         await waitFor(() => expect(window.h.elements).toHaveLength(0));
         expect(window.h.app.files).toEqual({});
         const count = traffic.length;
         await new Promise((resolve) => setTimeout(resolve, 600));
         expect(traffic).toHaveLength(count);
+        expect(writeStatus).toBeUndefined();
+        const left = await command("scene", "list", ...auth);
+        expect(left.revision).toBe(final.revision);
+        expect(left.document).toEqual(final.document);
+        console.info(
+          "Leaving cancelled the gated write with no retry or room revision change",
+        );
         expect(
           traffic.filter((r) => r === "PUT /applications/strict-fixture-move"),
         ).toHaveLength(1);
       } finally {
         releaseStaleProof();
+        releaseWrite();
         view.unmount();
       }
       const beforeWrongKey = traffic.length;

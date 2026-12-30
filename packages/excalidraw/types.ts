@@ -7,6 +7,7 @@ import type {
   NonDeleted,
   TextAlign,
   ExcalidrawElement,
+  ExcalidrawTextElement,
   GroupId,
   ExcalidrawBindableElement,
   Arrowhead,
@@ -494,7 +495,12 @@ export type OnUserFollowedPayload = {
   action: "FOLLOW" | "UNFOLLOW";
 };
 
+export type TextEditEvent =
+  | { phase: "start"; id: string }
+  | { phase: "submit"; element: ExcalidrawTextElement };
+
 export interface ExcalidrawProps {
+  onTextEdit?: (event: TextEditEvent) => void;
   onChange?: (
     elements: readonly OrderedExcalidrawElement[],
     appState: AppState,

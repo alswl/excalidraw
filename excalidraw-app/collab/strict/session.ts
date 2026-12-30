@@ -1,13 +1,18 @@
 import { CaptureUpdateAction, restoreElements } from "@excalidraw/excalidraw";
 import type { ImportedDataState } from "@excalidraw/excalidraw/data/types";
 import { syncInvalidIndices } from "@excalidraw/excalidraw/fractionalIndex";
-import type { ExcalidrawElement } from "@excalidraw/excalidraw/element/types";
+import type {
+  ExcalidrawElement,
+  ExcalidrawTextElement,
+} from "@excalidraw/excalidraw/element/types";
 import type {
   BinaryFileData,
   ExcalidrawImperativeAPI,
+  TextEditEvent,
 } from "@excalidraw/excalidraw/types";
 import type { StrictProtocol } from "./protocol";
 import { decodeBase64, StrictError } from "./protocol";
+import { patchLabel } from "./label";
 
 type ProtocolHead = Awaited<ReturnType<StrictProtocol["readHead"]>>;
 type RecordValue = Record<string, unknown>;
@@ -214,11 +219,16 @@ export class StrictSession {
   private timer?: ReturnType<typeof setTimeout>;
   #head?: ProtocolHead;
   private reportedRevision?: number;
+  #draft?: { id: string; base?: ProtocolHead };
+  #pending?: Awaited<ReturnType<StrictProtocol["prepareLabel"]>>;
+  private writing = false;
+  private reproject = false;
 
   constructor(
     private protocol: StrictProtocol,
     private editor: ExcalidrawImperativeAPI,
     private onError: (message: string) => void,
+    private onWriteError: (message: string) => void,
   ) {}
 
   start() {
@@ -226,9 +236,101 @@ export class StrictSession {
   }
 
   stop() {
+    const request = this.#pending?.commit.id;
     this.controller.abort();
     clearTimeout(this.timer);
     this.#head = undefined;
+    this.#draft = undefined;
+    this.#pending = undefined;
+    return request;
+  }
+
+  onTextEdit(event: TextEditEvent) {
+    if (this.controller.signal.aborted) {
+      return;
+    }
+    if (event.phase === "start") {
+      this.#draft = { id: event.id, base: this.#head };
+      return;
+    }
+    const draft = this.#draft;
+    this.#draft = undefined;
+    if (this.writing) {
+      return;
+    }
+    if (draft?.id !== event.element.id || !draft.base || this.#pending) {
+      this.reproject = true;
+      this.onWriteError(
+        "The label has no verified write base or an earlier write is unresolved.",
+      );
+      return;
+    }
+    void this.saveLabel(draft.base, event.element);
+  }
+
+  private async bounded<T>(work: (signal: AbortSignal) => Promise<T>) {
+    const deadline = new AbortController();
+    const abort = () => deadline.abort();
+    const timeout = setTimeout(abort, 5000);
+    this.controller.signal.addEventListener("abort", abort, { once: true });
+    try {
+      this.controller.signal.throwIfAborted();
+      return await work(deadline.signal);
+    } finally {
+      clearTimeout(timeout);
+      this.controller.signal.removeEventListener("abort", abort);
+    }
+  }
+
+  private async saveLabel(base: ProtocolHead, label: ExcalidrawTextElement) {
+    this.writing = true;
+    try {
+      const container = this.editor
+        .getSceneElementsIncludingDeleted()
+        .find(({ id }) => id === label.containerId);
+      const raw = patchLabel(base.raw, label.id, label, container);
+      if (!raw) {
+        return;
+      }
+      const candidate = await this.bounded((signal) =>
+        this.protocol.prepareLabel(base, label, raw, signal),
+      );
+      this.controller.signal.throwIfAborted();
+      this.#pending = candidate;
+      const result = await this.bounded((signal) =>
+        this.protocol.submitLabel(candidate, signal),
+      ).catch(() => "unknown");
+      if (result === "rejected") {
+        this.#pending = undefined;
+        throw new StrictError(
+          "The strict room declined the label edit. Check the current scene.",
+        );
+      }
+      if (
+        result === "committed" ||
+        (!this.controller.signal.aborted &&
+          (await this.bounded((signal) =>
+            this.protocol.recoverLabel(candidate, signal),
+          ).catch(() => false)))
+      ) {
+        this.#pending = undefined;
+      } else {
+        throw new StrictError(
+          `Strict label result is unconfirmed for request ${candidate.commit.id}.`,
+        );
+      }
+    } catch (error) {
+      if (!this.controller.signal.aborted) {
+        this.onWriteError(
+          error instanceof StrictError
+            ? error.message
+            : "Strict label write could not be verified.",
+        );
+      }
+    } finally {
+      this.writing = false;
+      this.reproject = true;
+    }
   }
 
   private async refresh() {
@@ -238,7 +340,13 @@ export class StrictSession {
     this.controller.signal.addEventListener("abort", abort, { once: true });
     try {
       const signal = deadline.signal;
+      if (this.#draft || this.writing) {
+        return;
+      }
       const head = await this.protocol.readHead(signal);
+      if (this.#draft || this.writing) {
+        return;
+      }
       if (
         this.#head &&
         (head.revision < this.#head.revision ||
@@ -249,6 +357,7 @@ export class StrictSession {
       }
 
       if (
+        this.reproject ||
         head.revision !== this.#head?.revision ||
         (this.reportedRevision !== head.revision && head.provenance)
       ) {
@@ -258,6 +367,9 @@ export class StrictSession {
           await new Promise((resolve) => setTimeout(resolve, 16));
         }
         signal.throwIfAborted();
+        if (this.#draft || this.writing) {
+          return;
+        }
         this.editor.addFiles(Array.from(files.values(), ({ file }) => file));
         this.editor.updateScene({
           elements: structuredClone(elements),
@@ -284,7 +396,8 @@ export class StrictSession {
           }
         }
         this.#head = head;
-        if (head.provenance) {
+        this.reproject = false;
+        if (head.provenance && this.reportedRevision !== head.revision) {
           this.reportedRevision = head.revision;
           await this.protocol.attest(
             head.provenance,
@@ -294,7 +407,6 @@ export class StrictSession {
         }
       }
       this.controller.signal.throwIfAborted();
-      this.timer = setTimeout(() => void this.refresh(), 500);
     } catch (error) {
       if (!this.controller.signal.aborted) {
         this.stop();
@@ -307,6 +419,9 @@ export class StrictSession {
     } finally {
       clearTimeout(timeout);
       this.controller.signal.removeEventListener("abort", abort);
+      if (!this.controller.signal.aborted) {
+        this.timer = setTimeout(() => void this.refresh(), 500);
+      }
     }
   }
 }

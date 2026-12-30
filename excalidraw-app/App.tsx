@@ -824,6 +824,9 @@ const ExcalidrawWrapper = ({ takeStrictAdmission }: AppProps) => {
       <Excalidraw
         excalidrawAPI={excalidrawRefCallback}
         onChange={onChange}
+        onTextEdit={
+          takeStrictAdmission ? collabAPI?.onStrictTextEdit : undefined
+        }
         initialData={initialStatePromiseRef.current.promise}
         isCollaborating={isCollaborating}
         onPointerUpdate={collabAPI?.onPointerUpdate}

@@ -4,6 +4,7 @@ import type {
   BinaryFileData,
   ExcalidrawImperativeAPI,
   SocketId,
+  TextEditEvent,
   Collaborator,
   Gesture,
 } from "@excalidraw/excalidraw/types";
@@ -110,6 +111,7 @@ export interface CollabAPI {
   onPointerUpdate: CollabInstance["onPointerUpdate"];
   startCollaboration: CollabInstance["startCollaboration"];
   startStrict: CollabInstance["startStrict"];
+  onStrictTextEdit: CollabInstance["onStrictTextEdit"];
   stopCollaboration: CollabInstance["stopCollaboration"];
   syncElements: CollabInstance["syncElements"];
   fetchImageFilesFromFirebase: CollabInstance["fetchImageFilesFromFirebase"];
@@ -235,6 +237,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       onPointerUpdate: this.onPointerUpdate,
       startCollaboration: this.startCollaboration,
       startStrict: this.startStrict,
+      onStrictTextEdit: this.onStrictTextEdit,
       syncElements: this.syncElements,
       fetchImageFilesFromFirebase: this.fetchImageFilesFromFirebase,
       stopCollaboration: this.stopCollaboration,
@@ -382,6 +385,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           this.stopStrict();
           this.setErrorDialog(message);
         },
+        this.setErrorDialog,
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
@@ -390,21 +394,30 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     }
   };
 
-  private stopStrict = () => {
+  onStrictTextEdit = (event: TextEditEvent) => {
+    this.#strictSession?.onTextEdit(event);
+  };
+
+  private stopStrict = (reportPending = false) => {
     if (this.#strictSession) {
-      this.#strictSession.stop();
+      const pending = this.#strictSession.stop();
       this.#strictSession = undefined;
       this.excalidrawAPI.resetScene({
         resetLoadingState: true,
         resetFiles: true,
       });
+      if (reportPending && pending) {
+        this.setErrorDialog(
+          `Strict label result is unconfirmed for request ${pending}.`,
+        );
+      }
     }
     this.setIsCollaborating(false);
   };
 
   stopCollaboration = (keepRemoteState = true) => {
     if (this.props.takeStrictAdmission) {
-      this.stopStrict();
+      this.stopStrict(true);
       return;
     }
     this.queueBroadcastAllElements.cancel();
