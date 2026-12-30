@@ -12,6 +12,18 @@ import {
   waitFor,
   within,
 } from "@excalidraw/excalidraw/tests/test-utils";
+import { openConfirmModal } from "@excalidraw/excalidraw/components/OverwriteConfirm/OverwriteConfirmState";
+import * as filesystem from "@excalidraw/excalidraw/data/filesystem";
+import type {
+  ExcalidrawTextElement,
+  FileId,
+} from "@excalidraw/excalidraw/element/types";
+import type {
+  DataURL,
+  ExcalidrawImperativeAPI,
+} from "@excalidraw/excalidraw/types";
+import { resolvablePromise } from "@excalidraw/excalidraw/utils";
+import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { Keyboard, Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
 import { afterEach, expect, test, vi } from "vitest";
 
@@ -22,6 +34,8 @@ import {
   StrictProtocol,
   strictWorkerNotice,
 } from "../collab/strict/protocol";
+import * as storage from "../data/config";
+import { StrictSession } from "../collab/strict/session";
 import { planLabel } from "../collab/strict/label";
 import {
   clearPendingLabel,
@@ -130,6 +144,177 @@ test("denied loopback Share offers Close with the usual modal focus and Escape",
   } finally {
     view.unmount();
   }
+});
+
+test.each(["command", "JSON export", "overwrite confirmation"] as const)(
+  "strict %s never hands the scene or PNG to cloud transport",
+  async (entry) => {
+    const bytes = vi.fn();
+    const files = vi.fn();
+    const fetch = vi.fn();
+    vi.stubGlobal("crypto", webcrypto);
+    vi.stubGlobal("fetch", fetch);
+    const backend = vi.spyOn(storage, "getStorageBackend").mockResolvedValue({
+      saveSceneForMigration: bytes,
+      saveFilesToStorageBackend: files,
+    } as unknown as Awaited<ReturnType<typeof storage.getStorageBackend>>);
+    const open = vi.spyOn(window, "open").mockImplementation(() => null);
+    const disk = vi.spyOn(filesystem, "fileSave").mockResolvedValue(null);
+    const view = await render(
+      <ExcalidrawApp takeStrictAdmission={() => undefined} />,
+    );
+    try {
+      fireEvent.keyDown(
+        await view.findByText("Strict room admission is unavailable."),
+        { key: "Escape" },
+      );
+      const id = "local-fixture-png" as FileId;
+      API.updateScene({
+        elements: [
+          API.createElement({
+            type: "image",
+            fileId: id,
+            width: 80,
+            height: 80,
+          }),
+        ],
+      });
+      act(() =>
+        window.h.app.addFiles([
+          {
+            id,
+            mimeType: "image/png",
+            dataURL: `data:image/png;base64,${png}` as DataURL,
+            created: 1,
+          },
+        ]),
+      );
+      if (entry === "command") {
+        fireEvent.keyDown(window, { key: "/", ctrlKey: true, metaKey: true });
+        fireEvent.change(await view.findByPlaceholderText(/search/i), {
+          target: { value: "Export to Excalidraw+" },
+        });
+        fireEvent.click(
+          await view.findByText("Export to Excalidraw+", { exact: true }),
+        );
+      } else if (entry === "JSON export") {
+        API.setAppState({ openDialog: { name: "jsonExport" } });
+        fireEvent.click(
+          await view.findByRole("button", { name: "Save to file" }),
+        );
+        await waitFor(() => expect(disk).toHaveBeenCalled());
+        API.setAppState({ openDialog: { name: "jsonExport" } });
+        fireEvent.click(await view.findByRole("button", { name: /^Export$/ }));
+      } else {
+        act(() => {
+          void openConfirmModal({
+            title: "Fixture",
+            description: "Fixture",
+            actionLabel: "Continue",
+            color: "warning",
+          });
+        });
+        fireEvent.click(
+          await view.findByRole("button", { name: "Export to Excalidraw+" }),
+        );
+      }
+      await waitFor(() => {
+        expect(
+          bytes.mock.calls.length ||
+            view.queryByText(
+              /Cloud export is unavailable|Couldn't export to Excalidraw/,
+            ),
+        ).toBeTruthy();
+      });
+      expect(bytes).not.toHaveBeenCalled();
+      expect(files).not.toHaveBeenCalled();
+      expect(fetch).not.toHaveBeenCalled();
+      expect(open).not.toHaveBeenCalled();
+    } finally {
+      if (entry === "overwrite confirmation") {
+        const button = view.queryByRole("button", { name: "Continue" });
+        if (button) {
+          fireEvent.click(button);
+        }
+      }
+      view.unmount();
+      disk.mockRestore();
+      open.mockRestore();
+      backend.mockRestore();
+    }
+  },
+);
+
+test("a definite HEAD_MOVED does not leave a recovery lock during the re-read", async () => {
+  const raw = JSON.stringify({
+    elements: [
+      {
+        id: "node",
+        type: "rectangle",
+        x: 0,
+        y: 0,
+        width: 80,
+        height: 40,
+        version: 1,
+        versionNonce: 10,
+        boundElements: [{ id: "label", type: "text" }],
+      },
+      {
+        id: "label",
+        type: "text",
+        containerId: "node",
+        text: "Old",
+        originalText: "Old",
+        version: 1,
+        versionNonce: 11,
+        fontSize: 20,
+      },
+    ],
+  });
+  const [container, original] = JSON.parse(raw).elements;
+  const head = { raw, revision: 1, proposal: "base", provenance: undefined };
+  const id = "12345678-1234-1234-1234-123456789abc";
+  const retryHead = resolvablePromise<never>();
+  const protocol = {
+    createLabelIntent: vi.fn(async () => ({ id })),
+    readWriteHead: vi
+      .fn()
+      .mockResolvedValueOnce({ ...head, expiresAt: Date.now() + 30000 })
+      .mockReturnValueOnce(retryHead),
+    prepareLabel: vi.fn(async () => ({ commit: { id } })),
+    submitLabel: vi.fn(async () => "head_moved"),
+  };
+  const session = new StrictSession(
+    protocol as unknown as StrictProtocol,
+    {
+      getSceneElementsIncludingDeleted: () => [container, original],
+    } as unknown as ExcalidrawImperativeAPI,
+    vi.fn(),
+    vi.fn(),
+    vi.fn(),
+    () => true,
+    vi.fn(),
+  );
+  // eslint-disable-next-line dot-notation
+  const saving = session["saveLabel"](head, {
+    ...original,
+    text: "New",
+    originalText: "New",
+    x: 10,
+    y: 10,
+    width: 50,
+    height: 20,
+  } as ExcalidrawTextElement);
+  await waitFor(() => expect(protocol.readWriteHead).toHaveBeenCalledTimes(2));
+  const stored = readPendingLabel();
+  const stopped = session.stop();
+  retryHead.reject(new DOMException("Fixture ended", "AbortError"));
+  await saving;
+  expect({ stored, stopped, remaining: readPendingLabel() }).toEqual({
+    stored: null,
+    stopped: null,
+    remaining: null,
+  });
 });
 
 test("ordinary and legacy Share keep their existing controls", async () => {
@@ -285,7 +470,7 @@ test.skipIf(!cli || !coordinator)(
             "original-png": {
               id: "original-png",
               mimeType: "image/png",
-              dataURL: `data:image/png;base64,${png}`,
+              dataURL: `data:image/png;base64,${png}` as DataURL,
             },
           },
           appState: { viewBackgroundColor: "#1a2b3c" },
@@ -461,6 +646,7 @@ test.skipIf(!cli || !coordinator)(
         }
         if (request === "PUT /writes") {
           const candidate = JSON.parse(init.body as string);
+          expect(readPendingLabel()).toBe(candidate.commit.id);
           writerPuts.push(candidate);
           writeRequest = candidate.commit.id;
           await writeGate;
@@ -986,7 +1172,9 @@ test.skipIf(!cli || !coordinator)(
         await waitFor(() =>
           expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(6),
         );
-        await openShare(view);
+        const shareOpener = view.getByTitle("Live collaboration...");
+        shareOpener.focus();
+        fireEvent.click(shareOpener);
         const status = await view.findByText("Strict room active");
         const strictShare = status.closest<HTMLElement>(".ShareDialog")!;
         const panel = within(strictShare);
@@ -1003,8 +1191,14 @@ test.skipIf(!cli || !coordinator)(
           panel.queryByRole("button", { name: "Export to Link" }),
         ).toBeNull();
         expect(panel.queryByRole("button", { name: "Copy link" })).toBeNull();
-        fireEvent.click(panel.getByRole("button", { name: "Stop session" }));
+        expect
+          .soft(strictShare.closest('[role="dialog"]'))
+          .toHaveAccessibleName("Live collaboration");
+        const stop = panel.getByRole("button", { name: "Stop session" });
+        stop.focus();
+        fireEvent.click(stop, { detail: 0 });
         await waitFor(() => expect(strictShare).not.toBeInTheDocument());
+        expect.soft(shareOpener).toHaveFocus();
         releaseWrite();
         await view.findByText(
           `Strict label result is unconfirmed for request ${writeRequest}.`,
@@ -1351,6 +1545,8 @@ test.skipIf(!cli || !coordinator)(
           expect(writerPuts).toHaveLength(putsBeforeWorker + 1),
         );
         const workerRequest = writeRequest;
+        const draft = beginLabelEdit("Unsaved worker draft");
+        const focusDraft = vi.spyOn(draft, "focus");
         const trafficBeforeWorker = traffic.length;
         act(() => {
           worker.controller = {};
@@ -1363,6 +1559,9 @@ test.skipIf(!cli || !coordinator)(
         expect(window.h.elements).toHaveLength(0);
         expect(window.h.app.files).toEqual({});
         expect(readPendingLabel()).toBe(workerRequest);
+        expect.soft(draft).not.toBeInTheDocument();
+        draft.dispatchEvent(new Event("blur"));
+        expect.soft(focusDraft).not.toHaveBeenCalled();
         act(() => {
           window.collab.setErrorDialog(null);
           worker.dispatchEvent(new Event("controllerchange"));

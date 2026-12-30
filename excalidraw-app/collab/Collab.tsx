@@ -565,15 +565,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     }
   };
 
-  private cancelImageInsertions = () => {
-    const [element] = this.excalidrawAPI.getSceneElementsIncludingDeleted();
-    if (element) {
-      Scene.getScene(element)?.cancelImageInsertions();
-    }
-  };
-
   private destroySocketClient = (opts?: { isUnload: boolean }) => {
-    this.cancelImageInsertions();
+    Scene.cancelImageInsertionsFor(this.excalidrawAPI);
     this.lastBroadcastedOrReceivedSceneVersion = -1;
     this.portal.close();
     this.fileManager.reset();
@@ -660,7 +653,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     let roomKey;
 
     if (existingRoomLinkData) {
-      this.cancelImageInsertions();
+      Scene.cancelImageInsertionsFor(this.excalidrawAPI);
       ({ roomId, roomKey } = existingRoomLinkData);
     } else {
       ({ roomId, roomKey } = await generateCollaborationLinkData());

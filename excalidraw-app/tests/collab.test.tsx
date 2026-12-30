@@ -662,4 +662,57 @@ describe("image insertion during collaboration", () => {
       expect(second.y).toBe(first.y + first.height + 25);
     },
   );
+
+  it.each(["scene reset", "empty room exit"] as const)(
+    "drops the remaining HTML images after %s during the first insertion",
+    async (change) => {
+      await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
+      act(() => {
+        void window.collab.startCollaboration(null);
+      });
+      await waitFor(() =>
+        expect(window.collab.getActiveRoomLink()).toBeTruthy(),
+      );
+      Object.assign(document, {
+        elementFromPoint: () => GlobalTestState.canvas,
+      });
+      const png = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+      vi.spyOn(blob, "ImageURLToFile").mockResolvedValue(png);
+      vi.spyOn(blob, "resizeImageFile").mockImplementation(
+        async (file) => file,
+      );
+      const first = resolvablePromise<FileId>();
+      const generateId = vi
+        .spyOn(blob, "generateIdFromFile")
+        .mockReturnValueOnce(first)
+        .mockResolvedValue(fileId);
+      h.app.imageCache.set(fileId, {
+        image: decodedImage(),
+        mimeType: "image/png",
+      });
+      const insert = vi.spyOn(h.app, "insertImageElement");
+      h.app.pasteFromClipboard(
+        createPasteEvent({
+          types: {
+            "text/html":
+              '<img src="https://example.invalid/one.png"><img src="https://example.invalid/two.png">',
+          },
+        }),
+      );
+      await waitFor(() => expect(generateId).toHaveBeenCalledTimes(1));
+      if (change === "scene reset") {
+        // eslint-disable-next-line dot-notation
+        act(() => h.app["resetScene"]({ resetLoadingState: true }));
+      } else {
+        API.updateScene({ elements: [] });
+        act(() => window.collab.stopCollaboration(false));
+      }
+      await act(async () => {
+        first.resolve(fileId);
+        await insert.mock.results[0].value;
+      });
+      expect(insert).toHaveBeenCalledTimes(1);
+      expect(h.app.scene.getNonDeletedElements()).toHaveLength(0);
+    },
+  );
 });

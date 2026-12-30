@@ -354,8 +354,6 @@ export class StrictSession {
 
   private async saveLabel(base: ProtocolHead, label: ExcalidrawTextElement) {
     this.writing = true;
-    let reserved: string | undefined;
-    let unconfirmed = false;
     try {
       const container = this.editor
         .getSceneElementsIncludingDeleted()
@@ -393,23 +391,22 @@ export class StrictSession {
         if (head.expiresAt <= Date.now()) {
           throw new StrictError("The strict room write ticket expired.");
         }
-        if (!reserved) {
-          if (!reservePendingLabel(intent.id)) {
-            throw new StrictError(
-              "This label was not saved because the tab could not reserve its recovery ID.",
-            );
-          }
-          reserved = intent.id;
+        if (!reservePendingLabel(intent.id)) {
+          throw new StrictError(
+            "This label was not saved because the tab could not reserve its recovery ID.",
+          );
         }
         this.#pending = candidate;
-        unconfirmed = true;
         const result = await this.bounded((signal) =>
           this.protocol.submitLabel(candidate, signal),
         ).catch(() => "unknown");
+        if (result !== "unknown") {
+          clearPendingLabel(intent.id);
+          this.#pending = undefined;
+        }
         if (this.controller.signal.aborted) {
           return;
         }
-        unconfirmed = result === "unknown";
         // An already-advanced preflight spends the same retry allowance.
         if (
           result === "head_moved" &&
@@ -425,12 +422,14 @@ export class StrictSession {
           );
         }
         if (result === "unknown") {
-          unconfirmed = !(await this.bounded((signal) =>
+          const recovered = await this.bounded((signal) =>
             this.protocol.recoverLabel(candidate, signal),
-          ).catch(() => false));
-          if (unconfirmed) {
+          ).catch(() => false);
+          if (!recovered) {
             throw new StrictError(pendingLabelNotice(intent.id));
           }
+          clearPendingLabel(intent.id);
+          this.#pending = undefined;
         }
         return;
       }
@@ -443,10 +442,6 @@ export class StrictSession {
         );
       }
     } finally {
-      if (reserved && !unconfirmed && !this.controller.signal.aborted) {
-        this.#pending = undefined;
-        clearPendingLabel(reserved);
-      }
       this.writing = false;
       this.reproject = true;
     }

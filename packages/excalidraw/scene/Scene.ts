@@ -16,7 +16,7 @@ import { isNonDeletedElement } from "../element";
 import type { LinearElementEditor } from "../element/linearElementEditor";
 import { isFrameLikeElement, isImageElement } from "../element/typeChecks";
 import { getSelectedElements } from "./selection";
-import type { AppState } from "../types";
+import type { AppState, ExcalidrawImperativeAPI } from "../types";
 import type { Assert, SameType } from "../utility-types";
 import { randomInteger } from "../random";
 import {
@@ -119,6 +119,22 @@ class Scene {
   // static methods/props
   // ---------------------------------------------------------------------------
 
+  private static imageInsertionCancellation = new WeakMap<
+    ExcalidrawImperativeAPI,
+    () => void
+  >();
+
+  static registerImageInsertionCancellation(
+    api: ExcalidrawImperativeAPI,
+    cancel: () => void,
+  ) {
+    Scene.imageInsertionCancellation.set(api, cancel);
+  }
+
+  static cancelImageInsertionsFor(api: ExcalidrawImperativeAPI) {
+    Scene.imageInsertionCancellation.get(api)?.();
+  }
+
   private static sceneMapByElement = new WeakMap<ExcalidrawElement, Scene>();
   private static sceneMapById = new Map<string, Scene>();
 
@@ -151,6 +167,11 @@ class Scene {
 
   private callbacks: Set<SceneStateCallback> = new Set();
   private imageInsertions = new Map<string, ImageInsertion>();
+  private imageInsertionScope = new AbortController();
+
+  get imageInsertionSignal() {
+    return this.imageInsertionScope.signal;
+  }
 
   private nonDeletedElements: readonly Ordered<NonDeletedExcalidrawElement>[] =
     [];
@@ -366,6 +387,8 @@ class Scene {
 
   cancelImageInsertions() {
     this.imageInsertions.clear();
+    this.imageInsertionScope.abort();
+    this.imageInsertionScope = new AbortController();
   }
 
   triggerUpdate() {

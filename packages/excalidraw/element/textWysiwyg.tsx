@@ -99,6 +99,9 @@ export const textWysiwyg = ({
   app: App;
   autoSelect?: boolean;
 }) => {
+  let isDestroyed = false;
+  let blurBinding: ReturnType<typeof setTimeout> | undefined;
+
   const textPropertiesUpdated = (
     updatedTextElement: ExcalidrawTextElement,
     editable: HTMLTextAreaElement,
@@ -120,6 +123,9 @@ export const textWysiwyg = ({
   };
 
   const updateWysiwygStyle = () => {
+    if (isDestroyed) {
+      return;
+    }
     const appState = app.state;
     const updatedTextElement =
       Scene.getScene(element)?.getElement<ExcalidrawTextElement>(id);
@@ -324,7 +330,7 @@ export const textWysiwyg = ({
   if (onChange) {
     editable.onpaste = async (event) => {
       const clipboardData = await parseClipboard(event, true);
-      if (!clipboardData.text) {
+      if (isDestroyed || !clipboardData.text) {
         return;
       }
       const data = normalizeText(clipboardData.text);
@@ -523,14 +529,10 @@ export const textWysiwyg = ({
   let submittedViaKeyboard = false;
   const handleSubmit = () => {
     // prevent double submit
-    if (isDestroyed) {
+    // Tear down before onSubmit so blur cannot submit or focus again.
+    if (!destroy()) {
       return;
     }
-    isDestroyed = true;
-    // cleanup must be run before onSubmit otherwise when app blurs the wysiwyg
-    // it'd get stuck in an infinite loop of blur→onSubmit after we re-focus the
-    // wysiwyg on update
-    cleanup();
     const updateElement = Scene.getScene(element)?.getElement(
       element.id,
     ) as ExcalidrawTextElement;
@@ -579,11 +581,18 @@ export const textWysiwyg = ({
     });
   };
 
-  const cleanup = () => {
-    // remove events to ensure they don't late-fire
+  const destroy = () => {
+    if (isDestroyed) {
+      return false;
+    }
+    isDestroyed = true;
+    clearTimeout(blurBinding);
+    cancelAnimationFrame(pointerBinding);
     editable.onblur = null;
     editable.oninput = null;
     editable.onkeydown = null;
+    editable.onpaste = null;
+    editable.onpointerdown = null;
 
     if (observer) {
       observer.disconnect();
@@ -591,7 +600,7 @@ export const textWysiwyg = ({
 
     window.removeEventListener("resize", updateWysiwygStyle);
     window.removeEventListener("wheel", stopEvent, true);
-    window.removeEventListener("pointerdown", onPointerDown);
+    window.removeEventListener("pointerdown", onPointerDown, true);
     window.removeEventListener("pointerup", bindBlurEvent);
     window.removeEventListener("blur", handleSubmit);
     window.removeEventListener("beforeunload", handleSubmit);
@@ -599,6 +608,7 @@ export const textWysiwyg = ({
     unbindOnScroll();
 
     editable.remove();
+    return true;
   };
 
   const bindBlurEvent = (event?: MouseEvent) => {
@@ -613,7 +623,8 @@ export const textWysiwyg = ({
       target instanceof HTMLElement &&
       target.classList.contains("properties-trigger");
 
-    setTimeout(() => {
+    clearTimeout(blurBinding);
+    blurBinding = setTimeout(() => {
       editable.onblur = handleSubmit;
 
       // case: clicking on the same property → no change → no update → no focus
@@ -695,8 +706,6 @@ export const textWysiwyg = ({
 
   // ---------------------------------------------------------------------------
 
-  let isDestroyed = false;
-
   if (autoSelect) {
     // select on init (focusing is done separately inside the bindBlurEvent()
     // because we need it to happen *after* the blur event from `pointerdown`)
@@ -720,11 +729,13 @@ export const textWysiwyg = ({
 
   // rAF (+ capture to by doubly sure) so we don't catch te pointerdown that
   // triggered the wysiwyg
-  requestAnimationFrame(() => {
+  const pointerBinding = requestAnimationFrame(() => {
     window.addEventListener("pointerdown", onPointerDown, { capture: true });
   });
   window.addEventListener("beforeunload", handleSubmit);
   excalidrawContainer
     ?.querySelector(".excalidraw-textEditorContainer")!
     .appendChild(editable);
+
+  return destroy;
 };

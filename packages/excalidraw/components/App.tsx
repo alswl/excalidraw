@@ -747,6 +747,9 @@ class App extends React.Component<AppProps, AppState> {
         onUserFollow: (cb) => this.onUserFollowEmitter.on(cb),
       } as const;
       if (typeof excalidrawAPI === "function") {
+        Scene.registerImageInsertionCancellation(api, () =>
+          this.scene.cancelImageInsertions(),
+        );
         excalidrawAPI(api);
       } else {
         console.error("excalidrawAPI should be a function!");
@@ -2253,8 +2256,13 @@ class App extends React.Component<AppProps, AppState> {
    * Resets scene & history.
    * ! Do not use to clear scene user action !
    */
+  private cancelTextEditing?: () => void;
+
   private resetScene = withBatchedUpdates(
     (opts?: { resetLoadingState: boolean; resetFiles?: boolean }) => {
+      this.cancelTextEditing?.();
+      this.cancelTextEditing = undefined;
+      this.scene.cancelImageInsertions();
       if (opts?.resetFiles) {
         this.files = {};
         this.imageCache.clear();
@@ -2524,6 +2532,8 @@ class App extends React.Component<AppProps, AppState> {
   }
 
   public componentWillUnmount() {
+    this.cancelTextEditing?.();
+    this.cancelTextEditing = undefined;
     (window as any).launchQueue?.setConsumer(() => {});
     this.renderer.destroy();
     this.scene.destroy();
@@ -3363,6 +3373,7 @@ class App extends React.Component<AppProps, AppState> {
       mixedContent.some((node) => node.type === "imageUrl") &&
       this.isToolSupported("image")
     ) {
+      const insertionSignal = this.scene.imageInsertionSignal;
       const imageURLs = mixedContent
         .filter((node) => node.type === "imageUrl")
         .map((node) => node.value);
@@ -3385,6 +3396,9 @@ class App extends React.Component<AppProps, AppState> {
       let hasPlacedImage = false;
       const nextSelectedIds: Record<ExcalidrawElement["id"], true> = {};
       for (const response of responses) {
+        if (insertionSignal.aborted) {
+          return;
+        }
         if (response.file) {
           const imageElement = this.createImageElement({
             sceneX,
@@ -3397,6 +3411,9 @@ class App extends React.Component<AppProps, AppState> {
             response.file,
             { alignTop: hasPlacedImage },
           );
+          if (insertionSignal.aborted) {
+            return;
+          }
           const current = initialized
             ? this.scene.getNonDeletedElement(initialized.id)
             : null;
@@ -4885,7 +4902,7 @@ class App extends React.Component<AppProps, AppState> {
     };
 
     this.props.onTextEdit?.({ phase: "start", id: element.id });
-    textWysiwyg({
+    this.cancelTextEditing = textWysiwyg({
       id: element.id,
       canvas: this.canvas,
       getViewportCoords: (x, y) => {
@@ -4908,6 +4925,7 @@ class App extends React.Component<AppProps, AppState> {
         }
       }),
       onSubmit: withBatchedUpdates(({ viaKeyboard, nextOriginalText }) => {
+        this.cancelTextEditing = undefined;
         const isDeleted = !nextOriginalText.trim();
         updateElement(nextOriginalText, isDeleted);
         // select the created text element only if submitting via keyboard

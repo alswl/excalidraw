@@ -78,13 +78,10 @@ export const exportToExcalidrawPlus = async (
 };
 
 export const ExportToExcalidrawPlus: React.FC<{
-  elements: readonly NonDeletedExcalidrawElement[];
-  appState: Partial<AppState>;
-  files: BinaryFiles;
-  name: string;
+  onExport: () => Promise<void>;
   onError: (error: Error) => void;
   onSuccess: () => void;
-}> = ({ elements, appState, files, name, onError, onSuccess }) => {
+}> = ({ onExport, onError, onSuccess }) => {
   const { t } = useI18n();
   return (
     <Card color="primary">
@@ -110,7 +107,7 @@ export const ExportToExcalidrawPlus: React.FC<{
         onClick={async () => {
           try {
             trackEvent("export", "eplus", `ui (${getFrame()})`);
-            await exportToExcalidrawPlus(elements, appState, files, name);
+            await onExport();
             onSuccess();
           } catch (error: any) {
             console.error(error);

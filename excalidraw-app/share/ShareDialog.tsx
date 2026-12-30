@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { copyTextToSystemClipboard } from "@excalidraw/excalidraw/clipboard";
 import { trackEvent } from "@excalidraw/excalidraw/analytics";
 import { getFrame } from "@excalidraw/excalidraw/utils";
@@ -25,10 +25,11 @@ import { atom, useAtom, useAtomValue } from "../app-jotai";
 import "./ShareDialog.scss";
 
 type OnExportToBackend = () => void;
-type ShareDialogType = "share" | "collaborationOnly";
+export type ShareDialogType = "share" | "collaborationOnly";
 
 export const shareDialogStateAtom = atom<
-  { isOpen: false } | { isOpen: true; type: ShareDialogType }
+  | { isOpen: false }
+  | { isOpen: true; type: ShareDialogType; opener?: HTMLElement }
 >({ isOpen: false });
 
 const getShareIcon = () => {
@@ -47,10 +48,11 @@ const getShareIcon = () => {
 
 export type ShareDialogProps = {
   collabAPI: CollabAPI | null;
-  handleClose: () => void;
+  handleClose: (restoreFocus?: HTMLElement) => void;
   onExportToBackend: OnExportToBackend;
   type: ShareDialogType;
   strictLoopback?: boolean;
+  opener?: HTMLElement;
 };
 
 type StopSessionProps = {
@@ -80,11 +82,17 @@ const StopSessionAction = ({ collabAPI, handleClose }: StopSessionProps) => {
   );
 };
 
-const ActiveStrictRoomDialog = (props: StopSessionProps) => {
+const ActiveStrictRoomDialog = ({
+  headingId,
+  ...props
+}: StopSessionProps & { headingId: string }) => {
   const { t } = useI18n();
   return (
     <>
-      <h3 className="ShareDialog__active__header ShareDialog__picker__header">
+      <h3
+        id={headingId}
+        className="ShareDialog__active__header ShareDialog__picker__header"
+      >
         {t("labels.liveCollaboration").replace(/\./g, "")}
       </h3>
       <div className="ShareDialog__picker__description">
@@ -279,6 +287,14 @@ const ShareDialogInner = (props: ShareDialogProps) => {
   const activeRoomLink = useAtomValue(activeRoomLinkAtom);
   const strictRoomStatus = useAtomValue(strictRoomStatusAtom);
   const [previousFocus] = useState(() => document.activeElement);
+  const headingId = useId();
+  const activeStrictRoom = props.collabAPI && strictRoomStatus === "active";
+  const closeStrictShare = () => {
+    props.handleClose(
+      props.opener ??
+        (previousFocus instanceof HTMLElement ? previousFocus : undefined),
+    );
+  };
   const ended = strictRoomStatus === "ended";
   const inactiveStrictRoom =
     props.strictLoopback && (!props.collabAPI || strictRoomStatus !== "active");
@@ -289,17 +305,24 @@ const ShareDialogInner = (props: ShareDialogProps) => {
       size="small"
       onCloseRequest={props.handleClose}
       title={false}
+      labelledBy={
+        activeStrictRoom || inactiveStrictRoom ? headingId : undefined
+      }
       autofocus={!inactiveStrictRoom}
     >
       <div className="ShareDialog">
         {props.collabAPI && strictRoomStatus === "active" ? (
           <ActiveStrictRoomDialog
             collabAPI={props.collabAPI}
-            handleClose={props.handleClose}
+            handleClose={closeStrictShare}
+            headingId={headingId}
           />
         ) : inactiveStrictRoom ? (
           <>
-            <h3 className="ShareDialog__active__header ShareDialog__picker__header">
+            <h3
+              id={headingId}
+              className="ShareDialog__active__header ShareDialog__picker__header"
+            >
               {t("labels.liveCollaboration").replace(/\./g, "")}
             </h3>
             <div className="ShareDialog__picker__description">
@@ -319,12 +342,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
                 size="large"
                 label={t("buttons.close")}
                 ref={focusClose}
-                onClick={() => {
-                  if (previousFocus instanceof HTMLElement) {
-                    previousFocus.focus();
-                  }
-                  props.handleClose();
-                }}
+                onClick={closeStrictShare}
               />
             </div>
           </>
@@ -350,6 +368,13 @@ export const ShareDialog = (props: {
   const [shareDialogState, setShareDialogState] = useAtom(shareDialogStateAtom);
 
   const { openDialog } = useUIAppState();
+  const focusAfterClose = useRef<HTMLElement | undefined>(undefined);
+  useLayoutEffect(() => {
+    if (!shareDialogState.isOpen) {
+      focusAfterClose.current?.focus();
+      focusAfterClose.current = undefined;
+    }
+  }, [shareDialogState.isOpen]);
 
   useEffect(() => {
     if (openDialog) {
@@ -363,10 +388,14 @@ export const ShareDialog = (props: {
 
   return (
     <ShareDialogInner
-      handleClose={() => setShareDialogState({ isOpen: false })}
+      handleClose={(restoreFocus) => {
+        focusAfterClose.current = restoreFocus;
+        setShareDialogState({ isOpen: false });
+      }}
       collabAPI={props.collabAPI}
       onExportToBackend={props.onExportToBackend}
       type={shareDialogState.type}
+      opener={shareDialogState.opener}
       strictLoopback={props.strictLoopback}
     />
   );

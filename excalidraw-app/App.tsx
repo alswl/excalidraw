@@ -109,6 +109,7 @@ import { openConfirmModal } from "@excalidraw/excalidraw/components/OverwriteCon
 import { OverwriteConfirmDialog } from "@excalidraw/excalidraw/components/OverwriteConfirm/OverwriteConfirm";
 import Trans from "@excalidraw/excalidraw/components/Trans";
 import { ShareDialog, shareDialogStateAtom } from "./share/ShareDialog";
+import type { ShareDialogType } from "./share/ShareDialog";
 import CollabError, { collabErrorIndicatorAtom } from "./collab/CollabError";
 import type { RemoteExcalidrawElement } from "@excalidraw/excalidraw/data/reconcile";
 import {
@@ -718,14 +719,39 @@ const ExcalidrawWrapper = ({
     null,
   );
 
+  const assertCloudExportAllowed = () => {
+    if (takeStrictAdmission || recoveryRequest) {
+      throw new Error("Cloud export is unavailable in strict rooms.");
+    }
+  };
+
+  const onExportToPlus = async (
+    elements: readonly NonDeletedExcalidrawElement[],
+    appState: Partial<AppState>,
+    files: BinaryFiles,
+    name: string,
+  ) => {
+    assertCloudExportAllowed();
+    await exportToExcalidrawPlus(elements, appState, files, name);
+  };
+
+  const exportCurrentSceneToPlus = () => {
+    if (excalidrawAPI) {
+      void onExportToPlus(
+        excalidrawAPI.getSceneElements(),
+        excalidrawAPI.getAppState(),
+        excalidrawAPI.getFiles(),
+        excalidrawAPI.getName(),
+      ).catch((error: Error) => setErrorMessage(error.message));
+    }
+  };
+
   const onExportToBackend = async (
     exportedElements: readonly NonDeletedExcalidrawElement[],
     appState: Partial<AppState>,
     files: BinaryFiles,
   ) => {
-    if (takeStrictAdmission) {
-      throw new Error("Cloud export is unavailable in strict rooms.");
-    }
+    assertCloudExportAllowed();
     if (exportedElements.length === 0) {
       throw new Error(t("alerts.cannotExportEmptyCanvas"));
     }
@@ -776,9 +802,20 @@ const ExcalidrawWrapper = ({
 
   const isOffline = useAtomValue(isOfflineAtom);
 
-  const onCollabDialogOpen = useCallback(
-    () => setShareDialogState({ isOpen: true, type: "collaborationOnly" }),
+  const openShareDialog = useCallback(
+    (type: ShareDialogType) => {
+      const opener = document.activeElement;
+      setShareDialogState({
+        isOpen: true,
+        type,
+        opener: opener instanceof HTMLElement ? opener : undefined,
+      });
+    },
     [setShareDialogState],
+  );
+  const onCollabDialogOpen = useCallback(
+    () => openShareDialog("collaborationOnly"),
+    [openShareDialog],
   );
 
   // browsers generally prevent infinite self-embedding, there are
@@ -864,10 +901,14 @@ const ExcalidrawWrapper = ({
                 ? (elements, appState, files) => {
                     return (
                       <ExportToExcalidrawPlus
-                        elements={elements}
-                        appState={appState}
-                        files={files}
-                        name={excalidrawAPI.getName()}
+                        onExport={() =>
+                          onExportToPlus(
+                            elements,
+                            appState,
+                            files,
+                            excalidrawAPI.getName(),
+                          )
+                        }
                         onError={(error) => {
                           excalidrawAPI?.updateScene({
                             appState: {
@@ -902,9 +943,7 @@ const ExcalidrawWrapper = ({
               {collabError.message && <CollabError collabError={collabError} />}
               <LiveCollaborationTrigger
                 isCollaborating={isCollaborating}
-                onSelect={() =>
-                  setShareDialogState({ isOpen: true, type: "share" })
-                }
+                onSelect={() => openShareDialog("share")}
               />
             </div>
           );
@@ -935,14 +974,7 @@ const ExcalidrawWrapper = ({
             <OverwriteConfirmDialog.Action
               title={t("overwriteConfirm.action.excalidrawPlus.title")}
               actionLabel={t("overwriteConfirm.action.excalidrawPlus.button")}
-              onClick={() => {
-                exportToExcalidrawPlus(
-                  excalidrawAPI.getSceneElements(),
-                  excalidrawAPI.getAppState(),
-                  excalidrawAPI.getFiles(),
-                  excalidrawAPI.getName(),
-                );
-              }}
+              onClick={exportCurrentSceneToPlus}
             >
               {t("overwriteConfirm.action.excalidrawPlus.description")}
             </OverwriteConfirmDialog.Action>
@@ -1012,10 +1044,7 @@ const ExcalidrawWrapper = ({
               ],
               icon: usersIcon,
               perform: () => {
-                setShareDialogState({
-                  isOpen: true,
-                  type: "collaborationOnly",
-                });
+                openShareDialog("collaborationOnly");
               },
             },
             {
@@ -1057,7 +1086,7 @@ const ExcalidrawWrapper = ({
                 "invite",
               ],
               perform: async () => {
-                setShareDialogState({ isOpen: true, type: "share" });
+                openShareDialog("share");
               },
             },
             {
@@ -1150,16 +1179,7 @@ const ExcalidrawWrapper = ({
               icon: exportToPlus,
               predicate: true,
               keywords: ["plus", "export", "save", "backup"],
-              perform: () => {
-                if (excalidrawAPI) {
-                  exportToExcalidrawPlus(
-                    excalidrawAPI.getSceneElements(),
-                    excalidrawAPI.getAppState(),
-                    excalidrawAPI.getFiles(),
-                    excalidrawAPI.getName(),
-                  );
-                }
-              },
+              perform: exportCurrentSceneToPlus,
             },
             {
               ...CommandPalette.defaultItems.toggleTheme,
