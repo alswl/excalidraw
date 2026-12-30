@@ -258,6 +258,7 @@ export class StrictSession {
     private onWriteError: (message: string) => void,
     private onWriteRecovered: (request: string) => void,
     private guardAddress: () => boolean,
+    private onReady: () => void,
   ) {}
 
   start() {
@@ -521,8 +522,12 @@ export class StrictSession {
             throw rasterError();
           }
         }
+        const firstVerifiedHead = !this.#head;
         this.#head = head;
         this.#projection = projection;
+        if (firstVerifiedHead) {
+          this.onReady();
+        }
         this.reproject = false;
         if (head.provenance && this.reportedRevision !== head.revision) {
           this.reportedRevision = head.revision;

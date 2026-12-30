@@ -92,6 +92,7 @@ import { pendingLabelNotice } from "./strict/pendingLabel";
 
 export const collabAPIAtom = atom<CollabAPI | null>(null);
 export const isCollaboratingAtom = atom(false);
+export const strictRoomActiveAtom = atom(false);
 export const isOfflineAtom = atom(false);
 
 interface CollabState {
@@ -410,6 +411,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           );
         },
         this.guardStrictAddress,
+        () => appJotaiStore.set(strictRoomActiveAtom, true),
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
@@ -440,6 +442,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private stopStrict = (reportPending = false, reason?: string) => {
+    appJotaiStore.set(strictRoomActiveAtom, false);
     if (this.#strictSession) {
       const pending = this.#strictSession.stop();
       this.#strictSession = undefined;

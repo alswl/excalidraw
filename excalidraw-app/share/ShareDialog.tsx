@@ -17,7 +17,7 @@ import {
 import { TextField } from "@excalidraw/excalidraw/components/TextField";
 import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
 import type { CollabAPI } from "../collab/Collab";
-import { activeRoomLinkAtom } from "../collab/Collab";
+import { activeRoomLinkAtom, strictRoomActiveAtom } from "../collab/Collab";
 import { useUIAppState } from "@excalidraw/excalidraw/context/ui-appState";
 import { useCopyStatus } from "@excalidraw/excalidraw/hooks/useCopiedIndicator";
 import { atom, useAtom, useAtomValue } from "../app-jotai";
@@ -50,6 +50,49 @@ export type ShareDialogProps = {
   handleClose: () => void;
   onExportToBackend: OnExportToBackend;
   type: ShareDialogType;
+};
+
+type StopSessionProps = {
+  collabAPI: CollabAPI;
+  handleClose: () => void;
+};
+
+const StopSessionAction = ({ collabAPI, handleClose }: StopSessionProps) => {
+  const { t } = useI18n();
+  return (
+    <div className="ShareDialog__active__actions">
+      <FilledButton
+        size="large"
+        variant="outlined"
+        color="danger"
+        label={t("roomDialog.button_stopSession")}
+        icon={playerStopFilledIcon}
+        onClick={() => {
+          trackEvent("share", "room closed");
+          collabAPI.stopCollaboration();
+          if (!collabAPI.isCollaborating()) {
+            handleClose();
+          }
+        }}
+      />
+    </div>
+  );
+};
+
+const ActiveStrictRoomDialog = (props: StopSessionProps) => {
+  const { t } = useI18n();
+  return (
+    <>
+      <h3 className="ShareDialog__active__header ShareDialog__picker__header">
+        {t("labels.liveCollaboration").replace(/\./g, "")}
+      </h3>
+      <div className="ShareDialog__picker__description">
+        <strong role="status">Strict room active</strong>
+        <span>Stopping the session leaves this strict room.</span>
+      </div>
+      <StopSessionAction {...props} />
+    </>
+  );
 };
 
 const ActiveRoomDialog = ({
@@ -155,22 +198,7 @@ const ActiveRoomDialog = ({
         <p>{t("roomDialog.desc_exitSession")}</p>
       </div>
 
-      <div className="ShareDialog__active__actions">
-        <FilledButton
-          size="large"
-          variant="outlined"
-          color="danger"
-          label={t("roomDialog.button_stopSession")}
-          icon={playerStopFilledIcon}
-          onClick={() => {
-            trackEvent("share", "room closed");
-            collabAPI.stopCollaboration();
-            if (!collabAPI.isCollaborating()) {
-              handleClose();
-            }
-          }}
-        />
-      </div>
+      <StopSessionAction collabAPI={collabAPI} handleClose={handleClose} />
     </>
   );
 };
@@ -243,11 +271,17 @@ const ShareDialogPicker = (props: ShareDialogProps) => {
 
 const ShareDialogInner = (props: ShareDialogProps) => {
   const activeRoomLink = useAtomValue(activeRoomLinkAtom);
+  const strictRoomActive = useAtomValue(strictRoomActiveAtom);
 
   return (
     <Dialog size="small" onCloseRequest={props.handleClose} title={false}>
       <div className="ShareDialog">
-        {props.collabAPI && activeRoomLink ? (
+        {props.collabAPI && strictRoomActive ? (
+          <ActiveStrictRoomDialog
+            collabAPI={props.collabAPI}
+            handleClose={props.handleClose}
+          />
+        ) : props.collabAPI && activeRoomLink ? (
           <ActiveRoomDialog
             collabAPI={props.collabAPI}
             activeRoomLink={activeRoomLink}

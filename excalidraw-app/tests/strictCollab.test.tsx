@@ -10,13 +10,12 @@ import {
   fireEvent,
   render,
   waitFor,
+  within,
 } from "@excalidraw/excalidraw/tests/test-utils";
 import { Keyboard, Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
 import { afterEach, expect, test, vi } from "vitest";
 
 import ExcalidrawApp from "../App";
-import { appJotaiStore } from "../app-jotai";
-import { collabAPIAtom } from "../collab/Collab";
 import type { StrictAdmission } from "../collab/strict/protocol";
 import { StrictProtocol } from "../collab/strict/protocol";
 import { planLabel } from "../collab/strict/label";
@@ -53,6 +52,34 @@ test("explicit strict mode refuses an absent grant without joining a legacy link
     expect(window.h.elements).toHaveLength(0);
   } finally {
     unmount();
+  }
+});
+
+const openShare = async (view: Awaited<ReturnType<typeof render>>) => {
+  fireEvent.keyDown(window, { key: "/", ctrlKey: true, metaKey: true });
+  const search = await view.findByPlaceholderText(/search/i);
+  fireEvent.change(search, { target: { value: "Share" } });
+  fireEvent.click(await view.findByText("Share", { exact: true }));
+};
+
+test("ordinary and legacy Share keep their existing controls", async () => {
+  const view = await render(<ExcalidrawApp />);
+  try {
+    await openShare(view);
+    const panel = within(await view.findByRole("dialog"));
+    expect(panel.getByRole("button", { name: "Start session" })).toBeEnabled();
+    expect(panel.getByRole("button", { name: "Export to Link" })).toBeEnabled();
+    expect(panel.queryByRole("status")).toBeNull();
+
+    act(() =>
+      window.collab.setActiveRoomLink("http://localhost/#room=legacy-fixture"),
+    );
+    expect(panel.getByRole("button", { name: "Stop session" })).toBeEnabled();
+    expect(panel.getByRole("button", { name: "Copy link" })).toBeEnabled();
+    expect(panel.queryByText("Strict room active")).toBeNull();
+  } finally {
+    act(() => window.collab.setActiveRoomLink(null));
+    view.unmount();
   }
 });
 
@@ -887,7 +914,25 @@ test.skipIf(!cli || !coordinator)(
         await waitFor(() =>
           expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(6),
         );
-        act(() => appJotaiStore.get(collabAPIAtom)!.stopCollaboration());
+        await openShare(view);
+        const status = await view.findByText("Strict room active");
+        const strictShare = status.closest<HTMLElement>(".ShareDialog")!;
+        const panel = within(strictShare);
+        expect(panel.getByRole("status")).toHaveTextContent(
+          "Strict room active",
+        );
+        expect(
+          panel.getByText("Stopping the session leaves this strict room."),
+        ).toBeVisible();
+        expect(
+          panel.queryByRole("button", { name: "Start session" }),
+        ).toBeNull();
+        expect(
+          panel.queryByRole("button", { name: "Export to Link" }),
+        ).toBeNull();
+        expect(panel.queryByRole("button", { name: "Copy link" })).toBeNull();
+        fireEvent.click(panel.getByRole("button", { name: "Stop session" }));
+        await waitFor(() => expect(strictShare).not.toBeInTheDocument());
         releaseWrite();
         await view.findByText(
           `Strict label result is unconfirmed for request ${writeRequest}.`,
@@ -905,7 +950,7 @@ test.skipIf(!cli || !coordinator)(
         // The fixture proved this gated write never reached the coordinator.
         clearPendingLabel(writeRequest);
         console.info(
-          "Leaving cancelled the gated write with no retry or room revision change",
+          "Share Stop closed the dialog, preserved the pending request ID, and cancelled the gated write",
         );
         expect(
           traffic.filter((r) => r === "PUT /applications/strict-fixture-move"),
