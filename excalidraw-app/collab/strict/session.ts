@@ -1,4 +1,5 @@
 import { CaptureUpdateAction, restoreElements } from "@excalidraw/excalidraw";
+import { getDefaultAppState } from "@excalidraw/excalidraw/appState";
 import type { ImportedDataState } from "@excalidraw/excalidraw/data/types";
 import { syncInvalidIndices } from "@excalidraw/excalidraw/fractionalIndex";
 import type {
@@ -11,7 +12,7 @@ import type {
   TextEditEvent,
 } from "@excalidraw/excalidraw/types";
 import type { StrictProtocol } from "./protocol";
-import { decodeBase64, StrictError } from "./protocol";
+import { decodeBase64, StrictError, StrictTransportError } from "./protocol";
 import { patchLabel } from "./label";
 
 type ProtocolHead = Awaited<ReturnType<StrictProtocol["readHead"]>>;
@@ -124,6 +125,23 @@ const project = async (raw: string, signal: AbortSignal) => {
   ) {
     throw new StrictError("Invalid strict room document.");
   }
+  const background =
+    isRecord(doc.appState) && Object.hasOwn(doc.appState, "viewBackgroundColor")
+      ? doc.appState.viewBackgroundColor
+      : getDefaultAppState().viewBackgroundColor;
+  if (
+    typeof background !== "string" ||
+    /^(?:currentcolor|inherit|initial|unset|revert(?:-layer)?)$|\bvar\(/i.test(
+      background.trim(),
+    )
+  ) {
+    throw new StrictError("The strict room canvas background is unsupported.");
+  }
+  const color = new Option().style;
+  color.color = background;
+  if (!color.color) {
+    throw new StrictError("The strict room canvas background is unsupported.");
+  }
   const sourceElements = doc.elements;
   const ids = new Set<string>();
   const files = new Map<string, { file: BinaryFileData; bytes: Uint8Array }>();
@@ -211,13 +229,15 @@ const project = async (raw: string, signal: AbortSignal) => {
       );
     }
   }
-  return { elements, files };
+  return { elements, files, background };
 };
 
 export class StrictSession {
   private controller = new AbortController();
   private timer?: ReturnType<typeof setTimeout>;
   #head?: ProtocolHead;
+  #projection?: Awaited<ReturnType<typeof project>>;
+  private needsFreshHead = false;
   private reportedRevision?: number;
   #draft?: { id: string; base?: ProtocolHead };
   #pending?: Awaited<ReturnType<StrictProtocol["prepareLabel"]>>;
@@ -229,6 +249,7 @@ export class StrictSession {
     private editor: ExcalidrawImperativeAPI,
     private onError: (message: string) => void,
     private onWriteError: (message: string) => void,
+    private onWriteRecovered: (request: string) => void,
   ) {}
 
   start() {
@@ -240,6 +261,7 @@ export class StrictSession {
     this.controller.abort();
     clearTimeout(this.timer);
     this.#head = undefined;
+    this.#projection = undefined;
     this.#draft = undefined;
     this.#pending = undefined;
     return request;
@@ -256,16 +278,49 @@ export class StrictSession {
     const draft = this.#draft;
     this.#draft = undefined;
     if (this.writing) {
-      return;
-    }
-    if (draft?.id !== event.element.id || !draft.base || this.#pending) {
-      this.reproject = true;
+      this.restoreVerifiedProjection();
       this.onWriteError(
-        "The label has no verified write base or an earlier write is unresolved.",
+        "This label was not saved because another label write is in progress.",
       );
       return;
     }
+    if (this.#pending) {
+      this.restoreVerifiedProjection();
+      this.onWriteError(
+        `Strict label result is unconfirmed for request ${
+          this.#pending.commit.id
+        }.`,
+      );
+      return;
+    }
+    if (this.needsFreshHead) {
+      this.restoreVerifiedProjection();
+      this.onWriteError(
+        "This label was not saved while the strict room reconnects.",
+      );
+      return;
+    }
+    if (draft?.id !== event.element.id || !draft.base) {
+      this.restoreVerifiedProjection();
+      this.onWriteError("The label has no verified write base.");
+      return;
+    }
     void this.saveLabel(draft.base, event.element);
+  }
+
+  private restoreVerifiedProjection() {
+    this.reproject = true;
+    if (this.#projection) {
+      this.applyProjection(this.#projection);
+    }
+  }
+
+  private applyProjection(projection: Awaited<ReturnType<typeof project>>) {
+    this.editor.updateScene({
+      elements: structuredClone(projection.elements),
+      appState: { viewBackgroundColor: projection.background },
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
   }
 
   private async bounded<T>(work: (signal: AbortSignal) => Promise<T>) {
@@ -361,7 +416,8 @@ export class StrictSession {
         head.revision !== this.#head?.revision ||
         (this.reportedRevision !== head.revision && head.provenance)
       ) {
-        const { elements, files } = await project(head.raw, signal);
+        const projection = await project(head.raw, signal);
+        const { elements, files, background } = projection;
         while (this.editor.getAppState().isLoading) {
           signal.throwIfAborted();
           await new Promise((resolve) => setTimeout(resolve, 16));
@@ -371,10 +427,22 @@ export class StrictSession {
           return;
         }
         this.editor.addFiles(Array.from(files.values(), ({ file }) => file));
-        this.editor.updateScene({
-          elements: structuredClone(elements),
-          captureUpdate: CaptureUpdateAction.NEVER,
-        });
+        this.applyProjection(projection);
+        // updateScene updates React app state asynchronously. Prove the
+        // background after the state commit, along with elements and files.
+        while (this.editor.getAppState().viewBackgroundColor !== background) {
+          if (signal.aborted) {
+            throw new StrictError(
+              "The editor did not apply the strict canvas background.",
+            );
+          }
+          await new Promise((resolve) => setTimeout(resolve, 16));
+        }
+        signal.throwIfAborted();
+        if (this.#draft || this.writing) {
+          this.reproject = true;
+          return;
+        }
         const visible = this.editor.getSceneElementsIncludingDeleted();
         if (!same(visible, elements)) {
           throw new StrictError(
@@ -396,6 +464,7 @@ export class StrictSession {
           }
         }
         this.#head = head;
+        this.#projection = projection;
         this.reproject = false;
         if (head.provenance && this.reportedRevision !== head.revision) {
           this.reportedRevision = head.revision;
@@ -406,14 +475,35 @@ export class StrictSession {
           );
         }
       }
-      this.controller.signal.throwIfAborted();
+      this.needsFreshHead = false;
+      const pending = this.#pending;
+      if (
+        pending &&
+        (await this.protocol.recoverLabel(pending, signal).catch(() => false))
+      ) {
+        if (!this.controller.signal.aborted) {
+          this.#pending = undefined;
+          this.onWriteRecovered(pending.commit.id);
+        }
+      }
     } catch (error) {
       if (!this.controller.signal.aborted) {
-        this.stop();
-        this.onError(
-          error instanceof StrictError
+        if (error instanceof StrictTransportError && this.#head) {
+          this.needsFreshHead = true;
+          if (!this.#draft && !this.writing) {
+            this.restoreVerifiedProjection();
+          }
+          return;
+        }
+        const request = this.stop();
+        const message =
+          error instanceof StrictError || error instanceof StrictTransportError
             ? error.message
-            : "Strict room verification failed.",
+            : "Strict room verification failed.";
+        this.onError(
+          request
+            ? `${message} Strict label result is unconfirmed for request ${request}.`
+            : message,
         );
       }
     } finally {

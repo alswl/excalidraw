@@ -165,7 +165,7 @@ test.skipIf(!cli || !coordinator)(
               dataURL: `data:image/png;base64,${png}`,
             },
           },
-          appState: {},
+          appState: { viewBackgroundColor: "#1a2b3c" },
         }),
       );
       await command(
@@ -209,6 +209,7 @@ test.skipIf(!cli || !coordinator)(
             },
             { op: "text", id: "label", text: "Source", container: "source" },
             { op: "arrow", id: "edge", start: "source", end: "end" },
+            { op: "text", id: "endLabel", text: "Beta", container: "end" },
           ],
         }),
       );
@@ -221,7 +222,7 @@ test.skipIf(!cli || !coordinator)(
         "--confirm",
         "room",
       );
-      const { source, label, edge, end } = draw.change.ids;
+      const { source, label, edge, end, endLabel } = draw.change.ids;
       const before = await command("scene", "list", ...auth);
 
       const target = "frontend-test";
@@ -256,6 +257,13 @@ test.skipIf(!cli || !coordinator)(
       vi.stubGlobal("createImageBitmap", decode);
       const traffic: string[] = [];
       let dropWriteReply = false;
+      let blockHead = false;
+      let failedHeads = 0;
+      let blockRecovery = false;
+      let mismatchEpoch = false;
+      const recoveredRequests: string[] = [];
+      let writeReplyGate: Promise<void> | undefined;
+      let releaseWriteReply: () => void = () => {};
       let writeGate: Promise<void> | undefined;
       let releaseWrite: () => void = () => {};
       let writeRequest = "";
@@ -273,6 +281,18 @@ test.skipIf(!cli || !coordinator)(
         );
         const request = `${init.method} ${path.slice(endpoint.length)}`;
         traffic.push(request);
+        if (request === "GET /head" && blockHead) {
+          failedHeads++;
+          throw new TypeError(
+            "Fixture temporarily disconnected the head read.",
+          );
+        }
+        if (request.startsWith("GET /writes/requests/") && blockRecovery) {
+          return new Response(null, { status: 503 });
+        }
+        if (request.startsWith("PUT /applications/")) {
+          expect(window.h.state.viewBackgroundColor).toBe("#1a2b3c");
+        }
         if (request === staleProof) {
           await staleProofGate;
         }
@@ -292,15 +312,31 @@ test.skipIf(!cli || !coordinator)(
           ...init,
           signal: controller.signal,
         });
+        if (request === "GET /head" && mismatchEpoch) {
+          const snapshot = await result.json();
+          return new Response(
+            JSON.stringify({
+              ...snapshot,
+              root: { ...snapshot.root, epoch: "wrong-epoch" },
+            }),
+            {
+              headers: { "Content-Type": "application/json" },
+            },
+          );
+        }
         if (request === staleProof) {
           staleProofStatus = result.status;
         }
         if (request === "PUT /writes") {
           writeStatus = result.status;
+          await writeReplyGate;
           if (dropWriteReply && result.ok) {
             await result.body?.cancel();
             throw new Error("Fixture dropped the committed write reply.");
           }
+        }
+        if (request.startsWith("GET /writes/requests/") && result.ok) {
+          recoveredRequests.push(request);
         }
         return result;
       });
@@ -328,6 +364,30 @@ test.skipIf(!cli || !coordinator)(
               new Error(`${error.message} (requests: ${traffic.join(", ")})`),
           },
         );
+        expect(window.h.state.viewBackgroundColor).toBe("#1a2b3c");
+        const beforeDisconnect = window.h.elements.map(({ id, version }) => ({
+          id,
+          version,
+        }));
+        const originalFiles = window.h.app.files;
+        const proofCount = () =>
+          traffic.filter((request) => request.startsWith("PUT /applications/"))
+            .length;
+        await waitFor(() =>
+          expect(traffic).toContain("PUT /applications/strict-fixture-draw"),
+        );
+        const proofsBeforeDisconnect = proofCount();
+        blockHead = true;
+        await waitFor(() => expect(failedHeads).toBeGreaterThan(1), {
+          timeout: 2000,
+        });
+        expect(
+          window.h.elements.map(({ id, version }) => ({ id, version })),
+        ).toEqual(beforeDisconnect);
+        expect(window.h.app.files).toEqual(originalFiles);
+        expect(window.h.state.viewBackgroundColor).toBe("#1a2b3c");
+        expect(proofCount()).toBe(proofsBeforeDisconnect);
+
         await writeFile(
           input,
           JSON.stringify({
@@ -337,6 +397,7 @@ test.skipIf(!cli || !coordinator)(
             ops: [{ op: "move", id: source, x: 90, y: 20 }],
           }),
         );
+        blockHead = false;
         const moved = await command(
           "scene",
           "apply",
@@ -351,6 +412,9 @@ test.skipIf(!cli || !coordinator)(
           "8s",
         );
         expect(moved.confirmation).toBe("browser");
+        console.info(
+          "Two head read failures retained verified canvas and PNG; the new head was attested after recovery with its background applied",
+        );
         expect(moved.browser_confirmation).toMatchObject({
           state: "confirmed",
           assets: "ready",
@@ -449,8 +513,10 @@ test.skipIf(!cli || !coordinator)(
         );
 
         const mouse = new Pointer("mouse");
-        const editLabel = (text: string) => {
-          const textElement = window.h.elements.find(({ id }) => id === label)!;
+        const editLabel = (text: string, elementID = label) => {
+          const textElement = window.h.elements.find(
+            ({ id }) => id === elementID,
+          )!;
           mouse.doubleClickAt(
             textElement.x + textElement.width / 2,
             textElement.y + textElement.height / 2,
@@ -463,8 +529,36 @@ test.skipIf(!cli || !coordinator)(
           Keyboard.exitTextEditor(editor!);
         };
         const beforeWrite = await command("scene", "list", ...auth);
+        writeReplyGate = new Promise<void>((resolve) => {
+          releaseWriteReply = resolve;
+        });
         editLabel("Review");
         await waitFor(() => expect(writeStatus).toBe(201));
+        const firstRequest = writeRequest;
+        editLabel("Second", endLabel);
+        await view.findByText(
+          "This label was not saved because another label write is in progress.",
+        );
+        expect(
+          window.h.elements.find(({ id }) => id === endLabel),
+        ).toMatchObject({ text: "Beta" });
+        expect(
+          traffic.filter((request) => request === "PUT /writes"),
+        ).toHaveLength(1);
+        releaseWriteReply();
+        writeReplyGate = undefined;
+        act(() => window.collab.setErrorDialog(null));
+        const firstReceipt = await actualFetch(
+          `${origin}${endpoint}/writes/requests/${firstRequest}`,
+          {
+            headers: { Authorization: `Bearer ${bearer}` },
+          },
+        );
+        expect(firstReceipt.status).toBe(200);
+        expect((await firstReceipt.json()).receipt.id).toBe(firstRequest);
+        console.info(
+          "Overlapping label was explicitly declined; first writer receipt remained available",
+        );
         const firstWrite = await command("scene", "list", ...auth);
         expect(firstWrite.revision).toBe(beforeWrite.revision + 1);
         const labelRecord = firstWrite.document.elements.find(
@@ -493,11 +587,34 @@ test.skipIf(!cli || !coordinator)(
           );
         await waitForProjectedLabel(labelRecord);
         dropWriteReply = true;
+        blockRecovery = true;
         writeStatus = undefined;
         editLabel("Verify");
         await waitFor(() => {
           expect(writeStatus).toBe(201);
           expect(traffic).toContain(`GET /writes/requests/${writeRequest}`);
+        });
+        const pendingRequest = writeRequest;
+        const pendingNotice = `Strict label result is unconfirmed for request ${pendingRequest}.`;
+        await view.findByText(pendingNotice);
+        const failedBeforePending = failedHeads;
+        blockHead = true;
+        await waitFor(() =>
+          expect(failedHeads).toBeGreaterThan(failedBeforePending),
+        );
+        expect(view.getByText(pendingNotice)).toBeTruthy();
+        expect(window.h.elements.find(({ id }) => id === label)).toMatchObject({
+          text: "Review",
+        });
+        expect(window.h.app.files).toEqual(originalFiles);
+        expect(recoveredRequests).toHaveLength(0);
+        blockRecovery = false;
+        blockHead = false;
+        await waitFor(() => {
+          expect(recoveredRequests).toEqual([
+            `GET /writes/requests/${pendingRequest}`,
+          ]);
+          expect(view.queryByText(pendingNotice)).toBeNull();
         });
         const recovered = await command("scene", "list", ...auth);
         expect(recovered.revision).toBe(firstWrite.revision + 1);
@@ -508,8 +625,9 @@ test.skipIf(!cli || !coordinator)(
         await waitForProjectedLabel(recoveredLabel);
         expect(traffic.filter((r) => r === "PUT /writes")).toHaveLength(2);
         expect(
-          traffic.filter((r) => r === `GET /writes/requests/${writeRequest}`),
-        ).toHaveLength(1);
+          traffic.filter((r) => r === `GET /writes/requests/${pendingRequest}`)
+            .length,
+        ).toBeGreaterThanOrEqual(2);
         console.info(
           `Lost write reply recovered through the original request at revision ${recovered.revision}; no second PUT`,
         );
@@ -606,6 +724,7 @@ test.skipIf(!cli || !coordinator)(
       } finally {
         releaseStaleProof();
         releaseWrite();
+        releaseWriteReply();
         view.unmount();
       }
       const beforeWrongKey = traffic.length;
@@ -627,6 +746,31 @@ test.skipIf(!cli || !coordinator)(
         expect(traffic.slice(beforeWrongKey)).toEqual(["GET /head"]);
       } finally {
         rejected.unmount();
+      }
+      const integrity = await render(
+        <ExcalidrawApp
+          takeStrictAdmission={() => ({ room, epoch, bearer, target, key })}
+        />,
+      );
+      try {
+        await waitFor(() =>
+          expect(window.h.elements.some(({ id }) => id === label)).toBe(true),
+        );
+        mismatchEpoch = true;
+        await integrity.findByText(
+          "Strict room epoch or revision does not match.",
+        );
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        const stoppedAt = traffic.length;
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        expect(traffic).toHaveLength(stoppedAt);
+        expect(traffic.at(-1)).toBe("GET /head");
+        console.info(
+          "A mismatched epoch closed the mounted session without another proof or retry",
+        );
+      } finally {
+        integrity.unmount();
       }
     } finally {
       server.kill();

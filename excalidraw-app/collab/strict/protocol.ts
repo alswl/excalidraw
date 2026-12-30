@@ -35,6 +35,27 @@ const maxResponseBytes = 1024 * 1024;
 
 export class StrictError extends Error {}
 
+export class StrictTransportError extends Error {}
+const transportFailure = () =>
+  new StrictTransportError(
+    "The strict room connection is temporarily unavailable.",
+  );
+
+const rejectedResponse = async (response: Response, message: string) => {
+  await response.body?.cancel().catch(() => {});
+  if (
+    response.status === 408 ||
+    response.status === 429 ||
+    response.status >= 500
+  ) {
+    throw transportFailure();
+  }
+  if (response.status === 401 || response.status === 403) {
+    throw new StrictError("Strict room authorization was rejected.");
+  }
+  throw new StrictError(message);
+};
+
 export const decodeBase64 = (data: string) =>
   Uint8Array.from(atob(data), (value) => value.charCodeAt(0));
 
@@ -56,7 +77,9 @@ const readJSON = async (response: Response) => {
   const utf8 = new TextDecoder("utf-8", { fatal: true });
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await reader.read().catch(() => {
+        throw transportFailure();
+      });
       if (done) {
         return JSON.parse(text + utf8.decode());
       }
@@ -124,8 +147,8 @@ export class StrictProtocol {
     return `agent-room/v1/${this.room}/${this.epoch}/${revision}`;
   }
 
-  private request(suffix: string, signal: AbortSignal, body?: object) {
-    return fetch(this.path + suffix, {
+  private async request(suffix: string, signal: AbortSignal, body?: object) {
+    const response = await fetch(this.path + suffix, {
       method: body ? "PUT" : "GET",
       headers: {
         Authorization: `Bearer ${this.#bearer}`,
@@ -134,16 +157,26 @@ export class StrictProtocol {
       body: body && JSON.stringify(body),
       cache: "no-store",
       credentials: "omit",
-      redirect: "error",
+      redirect: "manual",
       mode: "same-origin",
       signal,
+    }).catch(() => {
+      throw transportFailure();
     });
+    if (
+      response.type === "opaqueredirect" ||
+      (response.status >= 300 && response.status < 400)
+    ) {
+      await response.body?.cancel().catch(() => {});
+      throw new StrictError("Unexpected strict room redirect.");
+    }
+    return response;
   }
 
   async readHead(signal: AbortSignal) {
     const response = await this.request("/head", signal);
     if (!response.ok) {
-      throw new StrictError("Strict room head is unavailable.");
+      await rejectedResponse(response, "Strict room head is unavailable.");
     }
     const snapshot: Snapshot = await readJSON(response);
     if (
@@ -188,8 +221,13 @@ export class StrictProtocol {
             throw new StrictError("Invalid strict actor commit.");
           }
         }
-      } else if (actorResponse.status !== 404) {
-        throw new StrictError("Strict actor head is unavailable.");
+      } else if (actorResponse.status === 404) {
+        await actorResponse.body?.cancel();
+      } else {
+        await rejectedResponse(
+          actorResponse,
+          "Strict actor head is unavailable.",
+        );
       }
     }
     if (
@@ -381,13 +419,13 @@ export class StrictProtocol {
         JSON.stringify({ scene: "applied", assets }),
       ),
     });
+    if (!result.ok && result.status !== 409) {
+      await rejectedResponse(
+        result,
+        "Strict application evidence was not recorded.",
+      );
+    }
     await result.body?.cancel();
-    if (result.status === 409) {
-      return false;
-    }
-    if (!result.ok) {
-      throw new StrictError("Strict application evidence was not recorded.");
-    }
-    return true;
+    return result.ok;
   }
 }

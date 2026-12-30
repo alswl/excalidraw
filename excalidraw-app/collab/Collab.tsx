@@ -386,6 +386,14 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           this.setErrorDialog(message);
         },
         this.setErrorDialog,
+        (request) => {
+          this.setState((state) =>
+            state.errorMessage ===
+            `Strict label result is unconfirmed for request ${request}.`
+              ? { errorMessage: null }
+              : null,
+          );
+        },
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
