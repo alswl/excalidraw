@@ -23,6 +23,8 @@ export interface DialogProps {
   className?: string;
   size?: DialogSize;
   onCloseRequest(): void;
+  onKeyDown?: React.KeyboardEventHandler<HTMLDivElement>;
+  onKeyUp?: React.KeyboardEventHandler<HTMLDivElement>;
   title: React.ReactNode | false;
   labelledBy?: string;
   autofocus?: boolean;
@@ -109,6 +111,8 @@ export const Dialog = (props: DialogProps) => {
       labelledBy={props.labelledBy ?? "dialog-title"}
       maxWidth={getDialogSize(props.size)}
       onCloseRequest={onClose}
+      onKeyDown={props.onKeyDown}
+      onKeyUp={props.onKeyUp}
       closeOnClickOutside={props.closeOnClickOutside}
     >
       <Island ref={setIslandNode}>

@@ -1,4 +1,5 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import type { KeyboardEventHandler } from "react";
 import { copyTextToSystemClipboard } from "@excalidraw/excalidraw/clipboard";
 import { trackEvent } from "@excalidraw/excalidraw/analytics";
 import { getFrame } from "@excalidraw/excalidraw/utils";
@@ -286,6 +287,13 @@ const focusClose = (button: HTMLButtonElement | null) => {
   button?.focus();
 };
 
+// Keep native button activation inside Share, away from canvas edit and pan shortcuts.
+const keepShareActivation: KeyboardEventHandler<HTMLDivElement> = (event) => {
+  if (event.key === KEYS.ENTER || event.key === KEYS.SPACE) {
+    event.stopPropagation();
+  }
+};
+
 const ShareDialogInner = (props: ShareDialogProps) => {
   const activeRoomLink = useAtomValue(activeRoomLinkAtom);
   const strictRoomStatus = useAtomValue(strictRoomStatusAtom);
@@ -296,7 +304,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
   const getOpener = () =>
     props.opener ??
     (previousFocus instanceof HTMLElement ? previousFocus : null);
-  const stopStrictShare = () => {
+  const closeShare = () => {
     props.handleClose(() => {
       const opener = getOpener();
       return opener?.isConnected &&
@@ -316,7 +324,9 @@ const ShareDialogInner = (props: ShareDialogProps) => {
   return (
     <Dialog
       size="small"
-      onCloseRequest={props.handleClose}
+      onCloseRequest={closeShare}
+      onKeyDown={keepShareActivation}
+      onKeyUp={keepShareActivation}
       title={false}
       labelledBy={
         activeStrictRoom || inactiveStrictRoom ? headingId : undefined
@@ -327,7 +337,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
         {props.collabAPI && strictRoomStatus === "active" ? (
           <ActiveStrictRoomDialog
             collabAPI={props.collabAPI}
-            handleClose={stopStrictShare}
+            handleClose={closeShare}
             headingId={headingId}
           />
         ) : inactiveStrictRoom ? (
@@ -355,7 +365,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
                 size="large"
                 label={t("buttons.close")}
                 ref={focusClose}
-                onClick={() => props.handleClose(getOpener)}
+                onClick={closeShare}
               />
             </div>
           </>
@@ -363,7 +373,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
           <ActiveRoomDialog
             collabAPI={props.collabAPI}
             activeRoomLink={activeRoomLink}
-            handleClose={props.handleClose}
+            handleClose={closeShare}
           />
         ) : (
           <ShareDialogPicker {...props} />

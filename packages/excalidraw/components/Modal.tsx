@@ -6,12 +6,15 @@ import { KEYS } from "../keys";
 import type { AppState } from "../types";
 import { useCreatePortalContainer } from "../hooks/useCreatePortalContainer";
 import { useRef } from "react";
+import type { KeyboardEventHandler } from "react";
 
 export const Modal: React.FC<{
   className?: string;
   children: React.ReactNode;
   maxWidth?: number;
   onCloseRequest(): void;
+  onKeyDown?: KeyboardEventHandler<HTMLDivElement>;
+  onKeyUp?: KeyboardEventHandler<HTMLDivElement>;
   labelledBy: string;
   theme?: AppState["theme"];
   closeOnClickOutside?: boolean;
@@ -29,12 +32,14 @@ export const Modal: React.FC<{
     return null;
   }
 
-  const handleKeydown = (event: React.KeyboardEvent) => {
+  const handleKeydown: KeyboardEventHandler<HTMLDivElement> = (event) => {
     if (event.key === KEYS.ESCAPE) {
       event.nativeEvent.stopImmediatePropagation();
       event.stopPropagation();
       props.onCloseRequest();
+      return;
     }
+    props.onKeyDown?.(event);
   };
 
   return createPortal(
@@ -45,6 +50,7 @@ export const Modal: React.FC<{
       role="dialog"
       aria-modal="true"
       onKeyDown={handleKeydown}
+      onKeyUp={props.onKeyUp}
       aria-labelledby={props.labelledBy}
       data-prevent-outside-click
     >

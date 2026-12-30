@@ -319,9 +319,18 @@ test("a definite HEAD_MOVED does not leave a recovery lock during the re-read", 
   });
 });
 
-test.each(["main menu", "command palette"] as const)(
-  "strict Share Stop restores stable focus after opening from the %s",
-  async (entry) => {
+test.each([
+  ["main menu", "Stop"],
+  ["command palette", "Stop"],
+  ["main menu", "Close"],
+  ["command palette", "Escape"],
+  ["main menu", "overlay"],
+  ["command palette", "mobile Close"],
+  ["main menu", "Enter"],
+  ["command palette", "Space"],
+] as const)(
+  "strict Share returns focus from the %s after %s",
+  async (entry, action) => {
     window.history.replaceState({}, "", "/strict-room");
     vi.stubGlobal("crypto", webcrypto);
     const readHead = vi
@@ -332,6 +341,13 @@ test.each(["main menu", "command palette"] as const)(
         proposal: "fixture",
         provenance: undefined,
       });
+    const viewport =
+      action === "mobile Close"
+        ? [
+            vi.spyOn(document.body, "clientWidth", "get").mockReturnValue(390),
+            vi.spyOn(document.body, "clientHeight", "get").mockReturnValue(700),
+          ]
+        : [];
     const fetch = vi.fn();
     vi.stubGlobal("fetch", fetch);
     const view = await render(
@@ -349,10 +365,24 @@ test.each(["main menu", "command palette"] as const)(
       />,
     );
     try {
+      if (action === "mobile Close") {
+        fireEvent.resize(window);
+      }
       await waitFor(() =>
         expect(appJotaiStore.get(strictRoomStatusAtom)).toBe("active"),
       );
       const menu = view.getByTestId("main-menu-trigger");
+      if (action === "Close") {
+        act(() => window.collab.stopCollaboration());
+      }
+      if (action === "Enter" || action === "Space") {
+        const label = API.createElement({
+          type: "text",
+          text: "Existing label",
+        });
+        API.updateScene({ elements: [label] });
+        API.setAppState({ selectedElementIds: { [label.id]: true } });
+      }
       let transient: HTMLElement;
       if (entry === "main menu") {
         fireEvent.click(menu);
@@ -368,19 +398,74 @@ test.each(["main menu", "command palette"] as const)(
           detail: 0,
         });
       }
-      const stop = await view.findByRole("button", { name: "Stop session" });
+      const dialog = await view.findByRole("dialog", {
+        name: "Live collaboration",
+      });
+      const panel = within(dialog);
       expect(transient).not.toBeInTheDocument();
-      stop.focus();
-      fireEvent.click(stop, { detail: 0 });
-      await waitFor(() => expect(stop).not.toBeInTheDocument());
+      if (action === "Close" || action === "mobile Close") {
+        fireEvent.click(panel.getByRole("button", { name: "Close" }), {
+          detail: 0,
+        });
+      } else if (action === "Escape") {
+        const stop = panel.getByRole("button", { name: "Stop session" });
+        stop.focus();
+        fireEvent.keyDown(stop, { key: "Escape" });
+      } else if (action === "overlay") {
+        fireEvent.click(dialog.querySelector(".Modal__background")!);
+      } else {
+        const stop = panel.getByRole("button", { name: "Stop session" });
+        stop.focus();
+        if (action === "Enter" || action === "Space") {
+          const key = action === "Space" ? " " : action;
+          const flags = { key, code: action, bubbles: true, cancelable: true };
+          const down = new KeyboardEvent("keydown", flags);
+          expect(fireEvent(stop, down)).toBe(true);
+          expect(stop).toHaveFocus();
+          expect(window.h.app.state.editingTextElement).toBeNull();
+          const up = new KeyboardEvent("keyup", flags);
+          const globalKeyup = vi.fn();
+          document.addEventListener("keyup", globalKeyup);
+          try {
+            expect(fireEvent(stop, up)).toBe(true);
+            expect(globalKeyup).not.toHaveBeenCalled();
+          } finally {
+            document.removeEventListener("keyup", globalKeyup);
+          }
+        }
+        fireEvent.click(stop, { detail: 0 });
+      }
+      await waitFor(() => expect(dialog).not.toBeInTheDocument());
       expect(menu).toHaveFocus();
       expect(fetch).not.toHaveBeenCalled();
     } finally {
       view.unmount();
       readHead.mockRestore();
+      viewport.forEach((dimension) => dimension.mockRestore());
     }
   },
 );
+
+test("activation keys still reach the canvas outside Share", async () => {
+  const view = await render(<ExcalidrawApp />);
+  try {
+    const label = API.createElement({ type: "text", text: "Canvas label" });
+    API.updateScene({ elements: [label] });
+    API.setAppState({ selectedElementIds: { [label.id]: true } });
+    const canvas = view.container.querySelector<HTMLElement>(
+      ".excalidraw-container",
+    )!;
+    canvas.focus();
+    expect(fireEvent.keyDown(canvas, { key: " ", code: "Space" })).toBe(false);
+    fireEvent.keyUp(canvas, { key: " ", code: "Space" });
+    expect(fireEvent.keyDown(canvas, { key: "Enter", code: "Enter" })).toBe(
+      false,
+    );
+    expect(window.h.state.editingTextElement?.id).toBe(label.id);
+  } finally {
+    view.unmount();
+  }
+});
 
 test("ordinary and legacy Share keep their existing controls", async () => {
   const view = await render(<ExcalidrawApp />);
