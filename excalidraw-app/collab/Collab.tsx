@@ -96,7 +96,9 @@ import { pendingLabelNotice, readPendingLabel } from "./strict/pendingLabel";
 
 export const collabAPIAtom = atom<CollabAPI | null>(null);
 export const isCollaboratingAtom = atom(false);
-export const strictRoomActiveAtom = atom(false);
+export const strictRoomStatusAtom = atom<"unavailable" | "active" | "ended">(
+  "unavailable",
+);
 export const isOfflineAtom = atom(false);
 
 interface CollabState {
@@ -295,6 +297,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       window.removeEventListener("popstate", this.guardStrictAddress);
       window.removeEventListener("pagehide", this.onStrictPageHide);
       this.stopStrict();
+      appJotaiStore.set(strictRoomStatusAtom, "unavailable");
       if (appJotaiStore.get(collabAPIAtom)?.startStrict === this.startStrict) {
         appJotaiStore.set(collabAPIAtom, null);
       }
@@ -435,7 +438,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
           );
         },
         () => this.guardStrictAddress() && this.guardStrictWorker(),
-        () => appJotaiStore.set(strictRoomActiveAtom, true),
+        () => appJotaiStore.set(strictRoomStatusAtom, "active"),
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
@@ -487,8 +490,8 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private stopStrict = (reportPending = false, reason?: string) => {
-    appJotaiStore.set(strictRoomActiveAtom, false);
     if (this.#strictSession) {
+      appJotaiStore.set(strictRoomStatusAtom, "unavailable");
       const pending = this.#strictSession.stop();
       this.#strictSession = undefined;
       this.excalidrawAPI.resetScene({
@@ -506,7 +509,11 @@ class Collab extends PureComponent<CollabProps, CollabState> {
 
   stopCollaboration = (keepRemoteState = true) => {
     if (this.props.takeStrictAdmission) {
+      const ended = this.props.strictLoopback && this.#strictSession;
       this.stopStrict(true);
+      if (ended) {
+        appJotaiStore.set(strictRoomStatusAtom, "ended");
+      }
       return;
     }
     this.queueBroadcastAllElements.cancel();

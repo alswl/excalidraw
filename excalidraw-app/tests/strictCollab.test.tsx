@@ -17,7 +17,11 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import ExcalidrawApp from "../App";
 import type { StrictAdmission } from "../collab/strict/protocol";
-import { StrictProtocol, strictWorkerNotice } from "../collab/strict/protocol";
+import {
+  StrictError,
+  StrictProtocol,
+  strictWorkerNotice,
+} from "../collab/strict/protocol";
 import { planLabel } from "../collab/strict/label";
 import {
   clearPendingLabel,
@@ -61,6 +65,68 @@ const openShare = async (view: Awaited<ReturnType<typeof render>>) => {
   fireEvent.change(search, { target: { value: "Share" } });
   fireEvent.click(await view.findByText("Share", { exact: true }));
 };
+
+const getInactiveShare = async (
+  view: Awaited<ReturnType<typeof render>>,
+  status: string,
+  note: string,
+) => {
+  const dialog = (await view.findByText(status)).closest<HTMLElement>(
+    ".Dialog",
+  )!;
+  const panel = within(dialog);
+  expect(panel.getByRole("status")).toHaveTextContent(status);
+  expect(panel.getByText(note)).toBeVisible();
+  expect(panel.queryByRole("button", { name: "Start session" })).toBeNull();
+  expect(panel.queryByRole("button", { name: "Export to Link" })).toBeNull();
+  expect(panel.queryByRole("button", { name: "Copy link" })).toBeNull();
+  expect(panel.queryByRole("button", { name: "Stop session" })).toBeNull();
+  return panel.getByRole("button", { name: "Close" });
+};
+
+test("denied loopback Share offers Close with the usual modal focus and Escape", async () => {
+  window.history.replaceState({}, "", "/strict-room");
+  const fetchSpy = vi.fn();
+  vi.stubGlobal("fetch", fetchSpy);
+  const view = await render(
+    <ExcalidrawApp
+      strictLoopback
+      takeStrictAdmission={() => {
+        throw new StrictError("Strict room admission is unavailable.");
+      }}
+    />,
+  );
+  try {
+    const error = await view.findByText(
+      "Strict room admission is unavailable.",
+    );
+    fireEvent.keyDown(error, { key: "Escape" });
+    const opener = view.getByTitle("Live collaboration...");
+    const checkShare = async () => {
+      opener.focus();
+      fireEvent.click(opener);
+      const close = await getInactiveShare(
+        view,
+        "Strict room access unavailable",
+        "Use the trusted local entry for fresh admission.",
+      );
+      await waitFor(() => expect(close).toHaveFocus());
+      return close;
+    };
+
+    fireEvent.click(await checkShare());
+    expect(view.queryByText("Strict room access unavailable")).toBeNull();
+    expect(opener).toHaveFocus();
+
+    fireEvent.keyDown(await checkShare(), { key: "Escape" });
+    expect(view.queryByText("Strict room access unavailable")).toBeNull();
+    expect(opener).toHaveFocus();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(window.location.pathname).toBe("/strict-room");
+  } finally {
+    view.unmount();
+  }
+});
 
 test("ordinary and legacy Share keep their existing controls", async () => {
   const view = await render(<ExcalidrawApp />);
@@ -454,8 +520,10 @@ test.skipIf(!cli || !coordinator)(
       };
       const editLabel = (text: string, elementID = label) =>
         Keyboard.exitTextEditor(beginLabelEdit(text, elementID));
+      window.history.replaceState({}, "", "/strict-room");
       const view = await render(
         <ExcalidrawApp
+          strictLoopback
           takeStrictAdmission={() => {
             const value = admission;
             admission = undefined;
@@ -947,10 +1015,23 @@ test.skipIf(!cli || !coordinator)(
         expect(left.revision).toBe(final.revision);
         expect(left.document).toEqual(final.document);
         expect(readPendingLabel()).toBe(writeRequest);
+        act(() => window.collab.setErrorDialog(null));
+        await openShare(view);
+        const closeEnded = await getInactiveShare(
+          view,
+          "Strict room session ended",
+          "To rejoin, use the trusted local entry for fresh admission.",
+        );
+        await waitFor(() => expect(closeEnded).toHaveFocus());
+        fireEvent.click(closeEnded);
+        expect(view.queryByText("Strict room session ended")).toBeNull();
+        expect(readPendingLabel()).toBe(writeRequest);
+        expect(traffic).toHaveLength(count);
+        expect(window.location.pathname).toBe("/strict-room");
         // The fixture proved this gated write never reached the coordinator.
         clearPendingLabel(writeRequest);
         console.info(
-          "Share Stop closed the dialog, preserved the pending request ID, and cancelled the gated write",
+          "Share Stop preserved the pending request ID and cancelled the gated write; reopened Share showed the ended state without a room request",
         );
         expect(
           traffic.filter((r) => r === "PUT /applications/strict-fixture-move"),

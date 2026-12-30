@@ -17,7 +17,7 @@ import {
 import { TextField } from "@excalidraw/excalidraw/components/TextField";
 import { FilledButton } from "@excalidraw/excalidraw/components/FilledButton";
 import type { CollabAPI } from "../collab/Collab";
-import { activeRoomLinkAtom, strictRoomActiveAtom } from "../collab/Collab";
+import { activeRoomLinkAtom, strictRoomStatusAtom } from "../collab/Collab";
 import { useUIAppState } from "@excalidraw/excalidraw/context/ui-appState";
 import { useCopyStatus } from "@excalidraw/excalidraw/hooks/useCopiedIndicator";
 import { atom, useAtom, useAtomValue } from "../app-jotai";
@@ -50,6 +50,7 @@ export type ShareDialogProps = {
   handleClose: () => void;
   onExportToBackend: OnExportToBackend;
   type: ShareDialogType;
+  strictLoopback?: boolean;
 };
 
 type StopSessionProps = {
@@ -271,16 +272,49 @@ const ShareDialogPicker = (props: ShareDialogProps) => {
 
 const ShareDialogInner = (props: ShareDialogProps) => {
   const activeRoomLink = useAtomValue(activeRoomLinkAtom);
-  const strictRoomActive = useAtomValue(strictRoomActiveAtom);
+  const strictRoomStatus = useAtomValue(strictRoomStatusAtom);
+  const [previousFocus] = useState(() => document.activeElement);
+  const ended = strictRoomStatus === "ended";
+  const { t } = useI18n();
 
   return (
     <Dialog size="small" onCloseRequest={props.handleClose} title={false}>
       <div className="ShareDialog">
-        {props.collabAPI && strictRoomActive ? (
+        {props.collabAPI && strictRoomStatus === "active" ? (
           <ActiveStrictRoomDialog
             collabAPI={props.collabAPI}
             handleClose={props.handleClose}
           />
+        ) : props.strictLoopback ? (
+          <>
+            <h3 className="ShareDialog__active__header ShareDialog__picker__header">
+              {t("labels.liveCollaboration").replace(/\./g, "")}
+            </h3>
+            <div className="ShareDialog__picker__description">
+              <strong role="status">
+                {ended
+                  ? "Strict room session ended"
+                  : "Strict room access unavailable"}
+              </strong>
+              <span>
+                {ended
+                  ? "To rejoin, use the trusted local entry for fresh admission."
+                  : "Use the trusted local entry for fresh admission."}
+              </span>
+            </div>
+            <div className="ShareDialog__active__actions">
+              <FilledButton
+                size="large"
+                label={t("buttons.close")}
+                onClick={() => {
+                  if (previousFocus instanceof HTMLElement) {
+                    previousFocus.focus();
+                  }
+                  props.handleClose();
+                }}
+              />
+            </div>
+          </>
         ) : props.collabAPI && activeRoomLink ? (
           <ActiveRoomDialog
             collabAPI={props.collabAPI}
@@ -298,6 +332,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
 export const ShareDialog = (props: {
   collabAPI: CollabAPI | null;
   onExportToBackend: OnExportToBackend;
+  strictLoopback?: boolean;
 }) => {
   const [shareDialogState, setShareDialogState] = useAtom(shareDialogStateAtom);
 
@@ -319,6 +354,7 @@ export const ShareDialog = (props: {
       collabAPI={props.collabAPI}
       onExportToBackend={props.onExportToBackend}
       type={shareDialogState.type}
+      strictLoopback={props.strictLoopback}
     />
   );
 };

@@ -975,6 +975,7 @@ const ExcalidrawWrapper = ({
 
         <ShareDialog
           collabAPI={collabAPI}
+          strictLoopback={strictLoopback}
           onExportToBackend={async () => {
             if (excalidrawAPI) {
               try {
