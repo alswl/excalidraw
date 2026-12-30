@@ -84,6 +84,10 @@ import type {
   RemoteExcalidrawElement,
 } from "@excalidraw/excalidraw/data/reconcile";
 
+import type { TakeStrictAdmission } from "./strict/protocol";
+import { StrictProtocol } from "./strict/protocol";
+import { StrictSession } from "./strict/session";
+
 export const collabAPIAtom = atom<CollabAPI | null>(null);
 export const isCollaboratingAtom = atom(false);
 export const isOfflineAtom = atom(false);
@@ -105,6 +109,7 @@ export interface CollabAPI {
   isCollaborating: () => boolean;
   onPointerUpdate: CollabInstance["onPointerUpdate"];
   startCollaboration: CollabInstance["startCollaboration"];
+  startStrict: CollabInstance["startStrict"];
   stopCollaboration: CollabInstance["stopCollaboration"];
   syncElements: CollabInstance["syncElements"];
   fetchImageFilesFromFirebase: CollabInstance["fetchImageFilesFromFirebase"];
@@ -116,10 +121,13 @@ export interface CollabAPI {
 
 interface CollabProps {
   excalidrawAPI: ExcalidrawImperativeAPI;
+  takeStrictAdmission?: TakeStrictAdmission;
 }
 
 class Collab extends PureComponent<CollabProps, CollabState> {
   portal: Portal;
+  #strictSession?: StrictSession;
+  #strictStarted = false;
   fileManager: FileManager;
   excalidrawAPI: CollabProps["excalidrawAPI"];
   activeIntervalId: number | null;
@@ -226,6 +234,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       isCollaborating: this.isCollaborating,
       onPointerUpdate: this.onPointerUpdate,
       startCollaboration: this.startCollaboration,
+      startStrict: this.startStrict,
       syncElements: this.syncElements,
       fetchImageFilesFromFirebase: this.fetchImageFilesFromFirebase,
       stopCollaboration: this.stopCollaboration,
@@ -253,6 +262,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   componentWillUnmount() {
+    if (this.props.takeStrictAdmission) {
+      this.stopStrict();
+      if (appJotaiStore.get(collabAPIAtom)?.startStrict === this.startStrict) {
+        appJotaiStore.set(collabAPIAtom, null);
+      }
+    }
     window.removeEventListener("online", this.onOfflineStatusToggle);
     window.removeEventListener("offline", this.onOfflineStatusToggle);
     window.removeEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
@@ -280,10 +295,17 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   private onUnload = () => {
+    if (this.props.takeStrictAdmission) {
+      this.#strictSession?.stop();
+      return;
+    }
     this.destroySocketClient({ isUnload: true });
   };
 
   private beforeUnload = withBatchedUpdates((event: BeforeUnloadEvent) => {
+    if (this.props.takeStrictAdmission) {
+      return;
+    }
     const syncableElements = getSyncableElements(
       this.getSceneElementsIncludingDeleted(),
     );
@@ -343,7 +365,48 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     }
   };
 
+  startStrict = () => {
+    if (!this.props.takeStrictAdmission || this.#strictStarted) {
+      return;
+    }
+    this.#strictStarted = true;
+    try {
+      const admission = this.props.takeStrictAdmission();
+      if (!admission) {
+        throw new Error();
+      }
+      this.#strictSession = new StrictSession(
+        new StrictProtocol(admission),
+        this.excalidrawAPI,
+        (message) => {
+          this.stopStrict();
+          this.setErrorDialog(message);
+        },
+      );
+      this.setIsCollaborating(true);
+      this.#strictSession.start();
+    } catch {
+      this.setErrorDialog("Strict room admission is unavailable.");
+    }
+  };
+
+  private stopStrict = () => {
+    if (this.#strictSession) {
+      this.#strictSession.stop();
+      this.#strictSession = undefined;
+      this.excalidrawAPI.resetScene({
+        resetLoadingState: true,
+        resetFiles: true,
+      });
+    }
+    this.setIsCollaborating(false);
+  };
+
   stopCollaboration = (keepRemoteState = true) => {
+    if (this.props.takeStrictAdmission) {
+      this.stopStrict();
+      return;
+    }
     this.queueBroadcastAllElements.cancel();
     this.queueSaveToFirebase.cancel();
     this.loadImageFiles.cancel();
@@ -460,6 +523,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   startCollaboration = async (
     existingRoomLinkData: null | { roomId: string; roomKey: string },
   ) => {
+    if (this.props.takeStrictAdmission) {
+      return null;
+    }
     if (!this.state.username) {
       import("@excalidraw/random-username").then(({ getRandomUsername }) => {
         const username = getRandomUsername();
@@ -923,6 +989,9 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   syncElements = (elements: readonly OrderedExcalidrawElement[]) => {
+    if (this.props.takeStrictAdmission) {
+      return;
+    }
     this.broadcastElements(elements);
     this.queueSaveToFirebase();
   };
