@@ -92,6 +92,7 @@ export const actionClearCanvas = register({
     );
   },
   perform: (elements, appState, _, app) => {
+    app.scene.cancelImageInsertions();
     app.imageCache.clear();
     return {
       elements: elements.map((element) =>

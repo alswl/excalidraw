@@ -36,6 +36,8 @@ import {
 } from "../collab/strict/protocol";
 import * as storage from "../data/config";
 import { StrictSession } from "../collab/strict/session";
+import { strictRoomStatusAtom } from "../collab/Collab";
+import { appJotaiStore } from "../app-jotai";
 import { planLabel } from "../collab/strict/label";
 import {
   clearPendingLabel,
@@ -316,6 +318,69 @@ test("a definite HEAD_MOVED does not leave a recovery lock during the re-read", 
     remaining: null,
   });
 });
+
+test.each(["main menu", "command palette"] as const)(
+  "strict Share Stop restores stable focus after opening from the %s",
+  async (entry) => {
+    window.history.replaceState({}, "", "/strict-room");
+    vi.stubGlobal("crypto", webcrypto);
+    const readHead = vi
+      .spyOn(StrictProtocol.prototype, "readHead")
+      .mockResolvedValue({
+        raw: JSON.stringify({ type: "excalidraw", elements: [], files: {} }),
+        revision: 1,
+        proposal: "fixture",
+        provenance: undefined,
+      });
+    const fetch = vi.fn();
+    vi.stubGlobal("fetch", fetch);
+    const view = await render(
+      <ExcalidrawApp
+        strictLoopback
+        takeStrictAdmission={() => ({
+          room: "1".repeat(20),
+          epoch: "2".repeat(20),
+          target: "focus-fixture",
+          bearer: "a".repeat(43),
+          key: Buffer.alloc(16).toString("base64url"),
+          attest: false,
+          write: false,
+        })}
+      />,
+    );
+    try {
+      await waitFor(() =>
+        expect(appJotaiStore.get(strictRoomStatusAtom)).toBe("active"),
+      );
+      const menu = view.getByTestId("main-menu-trigger");
+      let transient: HTMLElement;
+      if (entry === "main menu") {
+        fireEvent.click(menu);
+        transient = await view.findByTestId("collab-button");
+        transient.focus();
+        fireEvent.click(transient, { detail: 0 });
+      } else {
+        fireEvent.keyDown(window, { key: "/", ctrlKey: true, metaKey: true });
+        transient = await view.findByPlaceholderText(/search/i);
+        transient.focus();
+        fireEvent.change(transient, { target: { value: "Share" } });
+        fireEvent.click(await view.findByText("Share", { exact: true }), {
+          detail: 0,
+        });
+      }
+      const stop = await view.findByRole("button", { name: "Stop session" });
+      expect(transient).not.toBeInTheDocument();
+      stop.focus();
+      fireEvent.click(stop, { detail: 0 });
+      await waitFor(() => expect(stop).not.toBeInTheDocument());
+      expect(menu).toHaveFocus();
+      expect(fetch).not.toHaveBeenCalled();
+    } finally {
+      view.unmount();
+      readHead.mockRestore();
+    }
+  },
+);
 
 test("ordinary and legacy Share keep their existing controls", async () => {
   const view = await render(<ExcalidrawApp />);

@@ -5,6 +5,10 @@ import {
   render,
   waitFor,
 } from "@excalidraw/excalidraw/tests/test-utils";
+import {
+  actionClearCanvas,
+  actionLoadScene,
+} from "@excalidraw/excalidraw/actions";
 import { createPasteEvent } from "@excalidraw/excalidraw/clipboard";
 import { Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
 import { ShapeCache } from "@excalidraw/excalidraw/scene/ShapeCache";
@@ -663,7 +667,12 @@ describe("image insertion during collaboration", () => {
     },
   );
 
-  it.each(["scene reset", "empty room exit"] as const)(
+  it.each([
+    "scene reset",
+    "empty room exit",
+    "file open",
+    "clear canvas",
+  ] as const)(
     "drops the remaining HTML images after %s during the first insertion",
     async (change) => {
       await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
@@ -700,19 +709,52 @@ describe("image insertion during collaboration", () => {
         }),
       );
       await waitFor(() => expect(generateId).toHaveBeenCalledTimes(1));
+      const expected: string[] = [];
       if (change === "scene reset") {
         // eslint-disable-next-line dot-notation
         act(() => h.app["resetScene"]({ resetLoadingState: true }));
-      } else {
+      } else if (change === "empty room exit") {
         API.updateScene({ elements: [] });
         act(() => window.collab.stopCollaboration(false));
+      } else if (change === "file open") {
+        const replacement = API.createElement({
+          type: "rectangle",
+          id: "replacement",
+          width: 50,
+          height: 50,
+        });
+        const file = new File(
+          [
+            JSON.stringify({
+              type: "excalidraw",
+              elements: [replacement],
+              files: {},
+            }),
+          ],
+          "replacement.excalidraw",
+          { type: "application/vnd.excalidraw+json" },
+        );
+        vi.spyOn(filesystem, "fileOpen").mockResolvedValue(file);
+        act(() => h.app.actionManager.executeAction(actionLoadScene, "ui"));
+        expected.push(replacement.id);
+        await waitFor(() =>
+          expect(
+            h.app.scene.getNonDeletedElements().map(({ id }) => id),
+          ).toEqual(expected),
+        );
+      } else {
+        act(() => h.app.actionManager.executeAction(actionClearCanvas, "ui"));
+        expect(h.app.scene.getNonDeletedElements()).toHaveLength(0);
       }
       await act(async () => {
         first.resolve(fileId);
         await insert.mock.results[0].value;
       });
       expect(insert).toHaveBeenCalledTimes(1);
-      expect(h.app.scene.getNonDeletedElements()).toHaveLength(0);
+      expect(h.app.scene.getNonDeletedElements().map(({ id }) => id)).toEqual(
+        expected,
+      );
+      expect(h.app.files[fileId]).toBeUndefined();
     },
   );
 });

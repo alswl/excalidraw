@@ -256,6 +256,7 @@ export const actionLoadScene = register({
         appState: loadedAppState,
         files,
       } = await loadFromJSON(appState, elements);
+      app.scene.cancelImageInsertions();
       return {
         elements: loadedElements,
         appState: loadedAppState,

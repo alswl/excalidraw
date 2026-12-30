@@ -5,6 +5,7 @@ import { getFrame } from "@excalidraw/excalidraw/utils";
 import { useI18n } from "@excalidraw/excalidraw/i18n";
 import { KEYS } from "@excalidraw/excalidraw/keys";
 import { Dialog } from "@excalidraw/excalidraw/components/Dialog";
+import { useExcalidrawContainer } from "@excalidraw/excalidraw/components/App";
 import {
   copyIcon,
   LinkIcon,
@@ -46,9 +47,11 @@ const getShareIcon = () => {
   return share;
 };
 
+type FocusTarget = () => HTMLElement | null | undefined;
+
 export type ShareDialogProps = {
   collabAPI: CollabAPI | null;
-  handleClose: (restoreFocus?: HTMLElement) => void;
+  handleClose: (restoreFocus?: FocusTarget) => void;
   onExportToBackend: OnExportToBackend;
   type: ShareDialogType;
   strictLoopback?: boolean;
@@ -289,11 +292,21 @@ const ShareDialogInner = (props: ShareDialogProps) => {
   const [previousFocus] = useState(() => document.activeElement);
   const headingId = useId();
   const activeStrictRoom = props.collabAPI && strictRoomStatus === "active";
-  const closeStrictShare = () => {
-    props.handleClose(
-      props.opener ??
-        (previousFocus instanceof HTMLElement ? previousFocus : undefined),
-    );
+  const { container } = useExcalidrawContainer();
+  const getOpener = () =>
+    props.opener ??
+    (previousFocus instanceof HTMLElement ? previousFocus : null);
+  const stopStrictShare = () => {
+    props.handleClose(() => {
+      const opener = getOpener();
+      return opener?.isConnected &&
+        opener !== document.body &&
+        opener !== document.documentElement
+        ? opener
+        : container?.querySelector<HTMLButtonElement>(
+            "button.main-menu-trigger",
+          );
+    });
   };
   const ended = strictRoomStatus === "ended";
   const inactiveStrictRoom =
@@ -314,7 +327,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
         {props.collabAPI && strictRoomStatus === "active" ? (
           <ActiveStrictRoomDialog
             collabAPI={props.collabAPI}
-            handleClose={closeStrictShare}
+            handleClose={stopStrictShare}
             headingId={headingId}
           />
         ) : inactiveStrictRoom ? (
@@ -342,7 +355,7 @@ const ShareDialogInner = (props: ShareDialogProps) => {
                 size="large"
                 label={t("buttons.close")}
                 ref={focusClose}
-                onClick={closeStrictShare}
+                onClick={() => props.handleClose(getOpener)}
               />
             </div>
           </>
@@ -368,10 +381,10 @@ export const ShareDialog = (props: {
   const [shareDialogState, setShareDialogState] = useAtom(shareDialogStateAtom);
 
   const { openDialog } = useUIAppState();
-  const focusAfterClose = useRef<HTMLElement | undefined>(undefined);
+  const focusAfterClose = useRef<FocusTarget | undefined>(undefined);
   useLayoutEffect(() => {
     if (!shareDialogState.isOpen) {
-      focusAfterClose.current?.focus();
+      focusAfterClose.current?.()?.focus();
       focusAfterClose.current = undefined;
     }
   }, [shareDialogState.isOpen]);
