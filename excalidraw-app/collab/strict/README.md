@@ -12,6 +12,18 @@ After initialization, a temporary transport failure keeps the last verified scen
 
 The tab stores one random pending label request ID in session storage before attempting the PUT. If the tab cannot reserve that ID, the write is declined. Reload without a new admission displays the ID with the existing error dialog and makes no room requests. A fresh writer admission can authenticate the same request's saved outcome by GET. A verified decision clears the record. The tab stores no authorization, ticket, canvas, or file data for recovery, and recovery never repeats the PUT.
 
+## Local production artifact
+
+Build with the existing cached toolchain and `VITE_APP_ENABLE_STRICT_LOOPBACK_ADMISSION=true yarn build:app:docker` for a local production check. Only the exact `/strict-room` entry on `127.0.0.1`, `localhost` or `[::1]` opts in. Serve the built index on that path from an isolated loopback origin. Keep the ordinary app on its existing path. A controlled strict page fails before admission when a service worker already controls it.
+
+Before mounting the strict App, the browser sends one same-origin JSON `POST /strict-room/admission` with body `{}`. The fixture proxy uses a short-lived one-use identity and chooses the room, epoch, target and role on the server. A short-lived HttpOnly SameSite cookie can carry the test identity. The proxy issues the named Go grant with its server-side operator credential. Return HTTP 200, `Content-Type: application/json`, `Cache-Control: no-store` and exactly these fields:
+
+```text
+{version:1, room, epoch, target, bearer, key, read:true, attest:boolean, write:boolean}
+```
+
+The browser accepts at most 2 KiB in three seconds and rejects redirects. Grant expiry and revocation remain Go decisions. The response stays in memory. A reader with both optional scopes set to false makes no writes or application reports. Recovery requires a new grant for the same writer and epoch. Reload without admission shows the original pending ID if present and makes no room requests. This fixture has no production identity issuer.
+
 ## Loopback verification
 
 Use a clean Go product checkout at `a9638db00db82db52bbb063cb0d7776e1adc5545`. From the frontend root, set `go_product` to that checkout and `evidence` to a private temporary directory.

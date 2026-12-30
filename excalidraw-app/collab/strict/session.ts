@@ -290,6 +290,11 @@ export class StrictSession {
     }
     const draft = this.#draft;
     this.#draft = undefined;
+    if (!this.protocol.canWrite) {
+      this.restoreVerifiedProjection();
+      this.onWriteError("The strict room grant is read-only.");
+      return;
+    }
     if (this.writing) {
       this.restoreVerifiedProjection();
       this.onWriteError(
@@ -542,7 +547,7 @@ export class StrictSession {
       const pending = this.#pending;
       const restored = this.#restoredRequest;
       const request = pending?.commit.id ?? restored;
-      if (request) {
+      if (request && this.protocol.canWrite) {
         const recovered = await (pending
           ? this.protocol.recoverLabel(pending, signal)
           : this.protocol.recoverStoredLabel(request, signal)

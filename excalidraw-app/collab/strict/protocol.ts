@@ -4,6 +4,9 @@ export type StrictAdmission = Readonly<{
   target: string;
   bearer: string;
   key: string;
+  // The existing development fixture may omit scopes. Loopback admission cannot.
+  attest?: boolean;
+  write?: boolean;
 }>;
 
 export type TakeStrictAdmission = () => StrictAdmission | undefined;
@@ -43,6 +46,26 @@ const encoder = new TextEncoder();
 const decoder = new TextDecoder("utf-8", { fatal: true });
 const maxResponseBytes = 1024 * 1024;
 
+export const isStrictAdmission = (input: unknown): input is StrictAdmission => {
+  if (!input || typeof input !== "object") {
+    return false;
+  }
+  const { room, epoch, target, bearer, key } =
+    input as Partial<StrictAdmission>;
+  return (
+    typeof room === "string" &&
+    roomID.test(room) &&
+    typeof epoch === "string" &&
+    roomID.test(epoch) &&
+    typeof target === "string" &&
+    name.test(target) &&
+    typeof bearer === "string" &&
+    /^[A-Za-z0-9_-]{43}$/.test(bearer) &&
+    typeof key === "string" &&
+    /^[A-Za-z0-9_-]{22}$/.test(key)
+  );
+};
+
 export class StrictError extends Error {}
 
 export class StrictTransportError extends Error {}
@@ -77,7 +100,10 @@ const sha256 = async (data: Uint8Array) =>
     b.toString(16).padStart(2, "0"),
   ).join("");
 
-const readJSON = async (response: Response) => {
+export const readStrictJSON = async (
+  response: Response,
+  maxBytes = maxResponseBytes,
+) => {
   const reader = response.body?.getReader();
   if (!reader) {
     throw new StrictError("Invalid strict room response.");
@@ -94,7 +120,7 @@ const readJSON = async (response: Response) => {
         return JSON.parse(text + utf8.decode());
       }
       received += value.byteLength;
-      if (received > maxResponseBytes) {
+      if (received > maxBytes) {
         throw new StrictError("Strict room response exceeds its size limit.");
       }
       text += utf8.decode(value, { stream: true });
@@ -105,6 +131,8 @@ const readJSON = async (response: Response) => {
 };
 
 export class StrictProtocol {
+  readonly canWrite: boolean;
+  readonly canAttest: boolean;
   #bearer: string;
   #key: Promise<CryptoKey>;
   #intentKey: () => Promise<CryptoKey>;
@@ -115,15 +143,11 @@ export class StrictProtocol {
 
   constructor(admission: StrictAdmission, private guardAddress: () => boolean) {
     const { room, epoch, target, bearer, key } = admission;
-    if (
-      !roomID.test(room) ||
-      !roomID.test(epoch) ||
-      !name.test(target) ||
-      !/^[A-Za-z0-9_-]{43}$/.test(bearer) ||
-      !/^[A-Za-z0-9_-]{22}$/.test(key)
-    ) {
+    if (!isStrictAdmission(admission)) {
       throw new StrictError("Invalid strict room admission.");
     }
+    this.canWrite = admission.write ?? true;
+    this.canAttest = admission.attest ?? true;
     this.room = room;
     this.epoch = epoch;
     this.target = target;
@@ -194,7 +218,7 @@ export class StrictProtocol {
     if (!response.ok) {
       await rejectedResponse(response, "Strict room head is unavailable.");
     }
-    const snapshot: Snapshot = await readJSON(response);
+    const snapshot: Snapshot = await readStrictJSON(response);
     if (
       snapshot.root?.epoch !== this.epoch ||
       !Number.isSafeInteger(snapshot.root.revision) ||
@@ -211,13 +235,13 @@ export class StrictProtocol {
       throw new StrictError("Strict room head authentication failed.");
     });
     let { commit, actor } = snapshot;
-    if (!commit) {
+    if (!commit && this.canAttest) {
       const actorResponse = await this.request(
         "/actor-applications/head",
         signal,
       );
       if (actorResponse.ok) {
-        const actorHead: Snapshot = await readJSON(actorResponse);
+        const actorHead: Snapshot = await readStrictJSON(actorResponse);
         // A head change between the two reads does not establish provenance.
         if (
           actorHead.root?.epoch === this.epoch &&
@@ -254,7 +278,7 @@ export class StrictProtocol {
       raw: decoder.decode(data),
       revision: snapshot.root.revision,
       proposal,
-      provenance: commit && { commit, actor },
+      provenance: this.canAttest && commit ? { commit, actor } : undefined,
     };
   }
 
@@ -292,6 +316,9 @@ export class StrictProtocol {
   }
 
   async readWriteHead(signal: AbortSignal): Promise<WriteHead> {
+    if (!this.canWrite) {
+      throw new StrictError("The strict room grant is read-only.");
+    }
     const head = await this.request("/writes/head", signal);
     if (!head.ok) {
       await rejectedResponse(
@@ -303,9 +330,11 @@ export class StrictProtocol {
       ticket,
       root,
       expires_at: expiry,
-    }: { ticket: string; root: Root; expires_at: string } = await readJSON(
-      head,
-    );
+    }: {
+      ticket: string;
+      root: Root;
+      expires_at: string;
+    } = await readStrictJSON(head);
     const expiresAt = Date.parse(expiry);
     if (
       root?.epoch !== this.epoch ||
@@ -393,7 +422,7 @@ export class StrictProtocol {
   }
 
   private async matchesWrite(response: Response, candidate: WriteCandidate) {
-    const { target, receipt, outcome } = await readJSON(response);
+    const { target, receipt, outcome } = await readStrictJSON(response);
     const expected = candidate.commit;
     return (
       target === this.target &&
@@ -407,13 +436,16 @@ export class StrictProtocol {
   }
 
   async submitLabel(candidate: WriteCandidate, signal: AbortSignal) {
+    if (!this.canWrite) {
+      return "rejected";
+    }
     const response = await this.request("/writes", signal, candidate);
     if (response.ok) {
       return (await this.matchesWrite(response, candidate))
         ? "committed"
         : "unknown";
     }
-    const { code } = await readJSON(response);
+    const { code } = await readStrictJSON(response);
     if (response.status === 409 && code === "HEAD_MOVED") {
       return "head_moved";
     }
@@ -431,6 +463,9 @@ export class StrictProtocol {
   }
 
   async recoverLabel(candidate: WriteCandidate, signal: AbortSignal) {
+    if (!this.canWrite) {
+      return false;
+    }
     const response = await this.request(
       `/writes/requests/${candidate.commit.id}`,
       signal,
@@ -445,12 +480,15 @@ export class StrictProtocol {
   // After reload only the request ID remains. A separately admitted
   // writer can authenticate its original outcome without recreating a PUT.
   async recoverStoredLabel(request: string, signal: AbortSignal) {
+    if (!this.canWrite) {
+      return false;
+    }
     const response = await this.request(`/writes/requests/${request}`, signal);
     if (!response.ok) {
       await response.body?.cancel();
       return false;
     }
-    const { target, receipt, outcome } = await readJSON(response);
+    const { target, receipt, outcome } = await readStrictJSON(response);
     if (
       target !== this.target ||
       receipt?.id !== request ||
@@ -484,6 +522,9 @@ export class StrictProtocol {
     assets: "ready" | "none",
     signal: AbortSignal,
   ) {
+    if (!this.canAttest) {
+      return false;
+    }
     const { commit, actor } = provenance;
     const suffix = actor ? `/agent-actor/${actor}` : "";
     const context = `${this.context(commit.revision)}/browser-apply/${

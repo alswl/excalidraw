@@ -86,9 +86,9 @@ import type {
 } from "@excalidraw/excalidraw/data/reconcile";
 
 import type { TakeStrictAdmission } from "./strict/protocol";
-import { StrictProtocol } from "./strict/protocol";
+import { StrictError, StrictProtocol } from "./strict/protocol";
 import { StrictSession } from "./strict/session";
-import { pendingLabelNotice } from "./strict/pendingLabel";
+import { pendingLabelNotice, readPendingLabel } from "./strict/pendingLabel";
 
 export const collabAPIAtom = atom<CollabAPI | null>(null);
 export const isCollaboratingAtom = atom(false);
@@ -415,8 +415,15 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       );
       this.setIsCollaborating(true);
       this.#strictSession.start();
-    } catch {
-      this.setErrorDialog("Strict room admission is unavailable.");
+    } catch (error) {
+      const message =
+        error instanceof StrictError
+          ? error.message
+          : "Strict room admission is unavailable.";
+      const pending = readPendingLabel();
+      this.setErrorDialog(
+        pending ? `${message} ${pendingLabelNotice(pending)}` : message,
+      );
     }
   };
 
