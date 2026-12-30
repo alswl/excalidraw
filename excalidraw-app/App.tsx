@@ -334,12 +334,14 @@ const initializeScene = async (opts: {
 
 type AppProps = {
   strictAddress?: string;
+  strictLoopback?: boolean;
   takeStrictAdmission?: import("./collab/strict/protocol").TakeStrictAdmission;
 };
 
 const ExcalidrawWrapper = ({
   takeStrictAdmission,
   strictAddress,
+  strictLoopback,
 }: AppProps) => {
   const initialAddress = useRef(strictAddress ?? window.location.href);
   const [recoveryRequest] = useState(() =>
@@ -967,6 +969,7 @@ const ExcalidrawWrapper = ({
             excalidrawAPI={excalidrawAPI}
             takeStrictAdmission={takeStrictAdmission}
             strictAddress={initialAddress.current}
+            strictLoopback={strictLoopback}
           />
         )}
 

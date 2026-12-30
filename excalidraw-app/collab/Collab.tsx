@@ -86,7 +86,11 @@ import type {
 } from "@excalidraw/excalidraw/data/reconcile";
 
 import type { TakeStrictAdmission } from "./strict/protocol";
-import { StrictError, StrictProtocol } from "./strict/protocol";
+import {
+  StrictError,
+  StrictProtocol,
+  strictWorkerNotice,
+} from "./strict/protocol";
 import { StrictSession } from "./strict/session";
 import { pendingLabelNotice, readPendingLabel } from "./strict/pendingLabel";
 
@@ -127,6 +131,7 @@ interface CollabProps {
   excalidrawAPI: ExcalidrawImperativeAPI;
   takeStrictAdmission?: TakeStrictAdmission;
   strictAddress: string;
+  strictLoopback?: boolean;
 }
 
 class Collab extends PureComponent<CollabProps, CollabState> {
@@ -219,6 +224,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       window.addEventListener("popstate", this.guardStrictAddress);
       window.addEventListener("pagehide", this.onStrictPageHide);
     }
+    if (this.props.strictLoopback) {
+      navigator.serviceWorker?.addEventListener(
+        "controllerchange",
+        this.guardStrictWorker,
+      );
+    }
     window.addEventListener(EVENT.BEFORE_UNLOAD, this.beforeUnload);
     window.addEventListener("online", this.onOfflineStatusToggle);
     window.addEventListener("offline", this.onOfflineStatusToggle);
@@ -273,6 +284,12 @@ class Collab extends PureComponent<CollabProps, CollabState> {
   };
 
   componentWillUnmount() {
+    if (this.props.strictLoopback) {
+      navigator.serviceWorker?.removeEventListener(
+        "controllerchange",
+        this.guardStrictWorker,
+      );
+    }
     if (this.props.takeStrictAdmission) {
       window.removeEventListener(EVENT.HASHCHANGE, this.guardStrictAddress);
       window.removeEventListener("popstate", this.guardStrictAddress);
@@ -395,8 +412,15 @@ class Collab extends PureComponent<CollabProps, CollabState> {
       if (!admission) {
         throw new Error();
       }
+      if (!this.guardStrictWorker()) {
+        throw new StrictError(strictWorkerNotice);
+      }
       this.#strictSession = new StrictSession(
-        new StrictProtocol(admission, this.guardStrictAddress),
+        new StrictProtocol(
+          admission,
+          this.guardStrictAddress,
+          this.guardStrictWorker,
+        ),
         this.excalidrawAPI,
         (message) => {
           this.stopStrict();
@@ -410,7 +434,7 @@ class Collab extends PureComponent<CollabProps, CollabState> {
               : null,
           );
         },
-        this.guardStrictAddress,
+        () => this.guardStrictAddress() && this.guardStrictWorker(),
         () => appJotaiStore.set(strictRoomActiveAtom, true),
       );
       this.setIsCollaborating(true);
@@ -440,10 +464,24 @@ class Collab extends PureComponent<CollabProps, CollabState> {
     return false;
   };
 
+  private guardStrictWorker = () => {
+    if (!this.props.strictLoopback || !navigator.serviceWorker?.controller) {
+      return true;
+    }
+    if (this.#strictSession) {
+      this.stopStrict(true, strictWorkerNotice);
+    }
+    return false;
+  };
+
   private onStrictPageHide = () => this.stopStrict(true);
 
   onStrictTextEdit = (event: TextEditEvent) => {
-    if (this.#strictSession && this.guardStrictAddress()) {
+    if (
+      this.#strictSession &&
+      this.guardStrictAddress() &&
+      this.guardStrictWorker()
+    ) {
       this.#strictSession.onTextEdit(event);
     }
   };

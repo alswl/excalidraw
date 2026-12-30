@@ -19,12 +19,16 @@ window.__EXCALIDRAW_SHA__ = import.meta.env.VITE_APP_GIT_SHA;
 const rootElement = document.getElementById("root")!;
 const root = createRoot(rootElement);
 const address = window.location.href;
-const mount = (takeStrictAdmission?: TakeStrictAdmission) => {
+const mount = (
+  takeStrictAdmission?: TakeStrictAdmission,
+  strictLoopback = false,
+) => {
   root.render(
     <StrictMode>
       <ExcalidrawApp
         takeStrictAdmission={takeStrictAdmission}
         strictAddress={takeStrictAdmission ? address : undefined}
+        strictLoopback={strictLoopback}
       />
     </StrictMode>,
   );
@@ -46,11 +50,11 @@ if (
   )
 ) {
   void requestStrictLoopbackAdmission(address).then(
-    (admission) => mount(once(admission)),
+    (admission) => mount(once(admission), true),
     (error: unknown) =>
       mount(() => {
         throw error;
-      }),
+      }, true),
   );
 } else {
   // Retain the existing development-only fixture.

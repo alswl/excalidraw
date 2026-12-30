@@ -17,7 +17,7 @@ import { afterEach, expect, test, vi } from "vitest";
 
 import ExcalidrawApp from "../App";
 import type { StrictAdmission } from "../collab/strict/protocol";
-import { StrictProtocol } from "../collab/strict/protocol";
+import { StrictProtocol, strictWorkerNotice } from "../collab/strict/protocol";
 import { planLabel } from "../collab/strict/label";
 import {
   clearPendingLabel,
@@ -1008,9 +1008,10 @@ test.skipIf(!cli || !coordinator)(
       }
       mismatchEpoch = false;
       writeGate = undefined;
-      const mountWriter = () =>
+      const mountWriter = (strictLoopback = false) =>
         render(
           <ExcalidrawApp
+            strictLoopback={strictLoopback}
             takeStrictAdmission={() => ({ room, epoch, bearer, target, key })}
           />,
         );
@@ -1124,7 +1125,19 @@ test.skipIf(!cli || !coordinator)(
         withoutGrant.unmount();
         window.history.replaceState({}, "", "/");
       }
-      const readmitted = await mountWriter();
+      const worker = Object.assign(new EventTarget(), {
+        controller: null as object | null,
+      });
+      const previousWorker = Object.getOwnPropertyDescriptor(
+        navigator,
+        "serviceWorker",
+      );
+      Object.defineProperty(navigator, "serviceWorker", {
+        configurable: true,
+        value: worker,
+      });
+      window.history.replaceState({}, "", "/strict-room");
+      const readmitted = await mountWriter(true);
       try {
         await waitFor(() => {
           expect(readPendingLabel()).toBeNull();
@@ -1235,10 +1248,58 @@ test.skipIf(!cli || !coordinator)(
         expect(limited.revision).toBe(afterPreflight.revision + 2);
         expect(limited.match.element.text).toBe("Early");
         console.info("A second HEAD_MOVED stopped the write with no third PUT");
+
+        const putsBeforeWorker = writerPuts.length;
+        writeGate = new Promise<void>((resolve) => {
+          releaseWrite = resolve;
+        });
+        await waitFor(() =>
+          expect(
+            window.h.elements.find(({ id }) => id === label),
+          ).toMatchObject({
+            versionNonce: limited.match.element.versionNonce,
+          }),
+        );
+        expect(Object.keys(window.h.app.files)).toContain("original-png");
+        editLabel("Worker");
+        await waitFor(() =>
+          expect(writerPuts).toHaveLength(putsBeforeWorker + 1),
+        );
+        const workerRequest = writeRequest;
+        const trafficBeforeWorker = traffic.length;
+        act(() => {
+          worker.controller = {};
+          worker.dispatchEvent(new Event("controllerchange"));
+        });
+        releaseWrite();
+        await readmitted.findByText(
+          `${strictWorkerNotice} ${pendingLabelNotice(workerRequest)}`,
+        );
+        expect(window.h.elements).toHaveLength(0);
+        expect(window.h.app.files).toEqual({});
+        expect(readPendingLabel()).toBe(workerRequest);
+        act(() => {
+          window.collab.setErrorDialog(null);
+          worker.dispatchEvent(new Event("controllerchange"));
+        });
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        expect(window.collab.state.errorMessage).toBeNull();
+        expect(traffic).toHaveLength(trafficBeforeWorker);
+        expect(
+          (await command("scene", "get", ...auth, "--id", label)).revision,
+        ).toBe(limited.revision);
+        console.info(
+          "Worker control closed the mounted session, cleared the canvas and PNG cache, and preserved the pending request with no follow-up",
+        );
       } finally {
         releaseTicket();
         releaseWrite();
         readmitted.unmount();
+        if (previousWorker) {
+          Object.defineProperty(navigator, "serviceWorker", previousWorker);
+        } else {
+          Reflect.deleteProperty(navigator, "serviceWorker");
+        }
       }
     } finally {
       server.kill();

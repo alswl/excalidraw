@@ -1,8 +1,11 @@
+import { webcrypto } from "node:crypto";
 import { afterEach, expect, test, vi } from "vitest";
 import {
   isStrictLoopbackEntry,
   requestStrictLoopbackAdmission,
 } from "../collab/strict/loopbackAdmission";
+
+import { StrictProtocol, strictWorkerNotice } from "../collab/strict/protocol";
 
 const grant = {
   version: 1,
@@ -132,4 +135,25 @@ test("the admission deadline aborts the sole request", async () => {
   await vi.advanceTimersByTimeAsync(3000);
   await rejected;
   expect(fetch).toHaveBeenCalledTimes(1);
+});
+
+test("a controller detected before its event blocks authenticated requests", async () => {
+  const worker = { controller: null as object | null };
+  const fetch = vi.fn().mockResolvedValueOnce(response(grant));
+  vi.stubGlobal("fetch", fetch);
+  vi.stubGlobal("crypto", webcrypto);
+  vi.stubGlobal("navigator", { serviceWorker: worker });
+  const admission = await requestStrictLoopbackAdmission(enter());
+  const protocol = new StrictProtocol(
+    admission,
+    () => true,
+    () => !worker.controller,
+  );
+
+  worker.controller = {};
+  await expect(protocol.readHead(new AbortController().signal)).rejects.toThrow(
+    strictWorkerNotice,
+  );
+  expect(fetch).toHaveBeenCalledTimes(1);
+  expect(fetch.mock.calls[0][0]).toBe("/strict-room/admission");
 });

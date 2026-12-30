@@ -68,6 +68,9 @@ export const isStrictAdmission = (input: unknown): input is StrictAdmission => {
 
 export class StrictError extends Error {}
 
+export const strictWorkerNotice =
+  "The strict room was closed after a service worker took control.";
+
 export class StrictTransportError extends Error {}
 const transportFailure = () =>
   new StrictTransportError(
@@ -141,7 +144,11 @@ export class StrictProtocol {
   private readonly epoch: string;
   private readonly target: string;
 
-  constructor(admission: StrictAdmission, private guardAddress: () => boolean) {
+  constructor(
+    admission: StrictAdmission,
+    private guardAddress: () => boolean,
+    private guardWorker?: () => boolean,
+  ) {
     const { room, epoch, target, bearer, key } = admission;
     if (!isStrictAdmission(admission)) {
       throw new StrictError("Invalid strict room admission.");
@@ -186,6 +193,9 @@ export class StrictProtocol {
       throw new StrictError(
         "The strict room was closed after the address changed.",
       );
+    }
+    if (this.guardWorker?.() === false) {
+      throw new StrictError(strictWorkerNotice);
     }
     signal.throwIfAborted();
     const response = await fetch(this.path + suffix, {
