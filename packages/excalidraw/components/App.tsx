@@ -3389,6 +3389,7 @@ class App extends React.Component<AppProps, AppState> {
           const imageElement = this.createImageElement({
             sceneX,
             sceneY: y,
+            minY: hasPlacedImage ? y : undefined,
           });
 
           const initialized = await this.insertImageElement(
@@ -7593,13 +7594,15 @@ class App extends React.Component<AppProps, AppState> {
   private createImageElement = ({
     sceneX,
     sceneY,
+    minY,
     addToFrameUnderCursor = true,
   }: {
     sceneX: number;
     sceneY: number;
+    minY?: number;
     addToFrameUnderCursor?: boolean;
   }) => {
-    const [gridX, gridY] = getGridPoint(
+    const [gridX, snappedY] = getGridPoint(
       sceneX,
       sceneY,
       this.lastPointerDownEvent?.[KEYS.CTRL_OR_CMD]
@@ -7607,6 +7610,7 @@ class App extends React.Component<AppProps, AppState> {
         : this.getEffectiveGridSize(),
     );
 
+    const gridY = minY === undefined ? snappedY : Math.max(snappedY, minY);
     const topLayerFrame = addToFrameUnderCursor
       ? this.getTopLayerFrameAtSceneCoords({
           x: gridX,
@@ -10071,7 +10075,7 @@ class App extends React.Component<AppProps, AppState> {
         const placeholderSize = 100 / this.state.zoom.value;
         mutateElement(imageElement, {
           x: imageElement.x - placeholderSize / 2,
-          y: imageElement.y - placeholderSize / 2,
+          y: alignTop ? imageElement.y : imageElement.y - placeholderSize / 2,
           width: placeholderSize,
           height: placeholderSize,
         });

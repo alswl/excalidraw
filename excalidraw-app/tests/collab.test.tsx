@@ -575,4 +575,91 @@ describe("image insertion during collaboration", () => {
       expect(second.y).toBe(first.y + first.height + 25);
     },
   );
+
+  it.each([
+    { name: "100-unit grid", gridModeEnabled: true, decodeFails: false },
+    {
+      name: "uncached decode failure",
+      gridModeEnabled: false,
+      decodeFails: true,
+    },
+  ])(
+    "keeps the next HTML image below the first with $name",
+    async ({ gridModeEnabled, decodeFails }) => {
+      await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
+      Object.assign(document, {
+        elementFromPoint: () => GlobalTestState.canvas,
+      });
+      API.setAppState({ height: 600, gridModeEnabled, gridSize: 100 });
+
+      const png = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+      vi.spyOn(blob, "ImageURLToFile").mockResolvedValue(png);
+      vi.spyOn(blob, "resizeImageFile").mockImplementation(
+        async (file) => file,
+      );
+      const secondID = "second-fixture-image" as FileId;
+      vi.spyOn(blob, "generateIdFromFile")
+        .mockResolvedValueOnce(fileId)
+        .mockResolvedValueOnce(secondID);
+      h.app.imageCache.set(fileId, {
+        image: decodedImage(),
+        mimeType: "image/png",
+      });
+      const secondImage = decodedImage();
+      if (decodeFails) {
+        vi.stubGlobal(
+          "Image",
+          class {
+            constructor() {
+              return secondImage;
+            }
+          },
+        );
+      } else {
+        h.app.imageCache.set(secondID, {
+          image: secondImage,
+          mimeType: "image/png",
+        });
+      }
+
+      const pointer = new Pointer("mouse");
+      pointer.moveTo(170, 180);
+      const insert = vi.spyOn(h.app, "insertImageElement");
+      h.app.pasteFromClipboard(
+        createPasteEvent({
+          types: {
+            "text/html":
+              '<img src="https://example.invalid/one.png"><img src="https://example.invalid/two.png">',
+          },
+        }),
+      );
+      await waitFor(() => expect(insert).toHaveBeenCalledTimes(2));
+      if (decodeFails) {
+        await waitFor(() =>
+          expect(h.app.imageCache.get(secondID)?.image).toBeInstanceOf(Promise),
+        );
+      }
+      await act(async () => {
+        if (decodeFails) {
+          secondImage.dispatchEvent(new Event("error"));
+        }
+        await insert.mock.results[1].value;
+      });
+
+      const [first, second] = h.app.scene.getNonDeletedElements();
+      expect(first).toMatchObject({
+        fileId,
+        height: 8,
+        y: gridModeEnabled ? 196 : 176,
+      });
+      expect(second).toMatchObject({
+        fileId: secondID,
+        height: decodeFails ? 100 : 8,
+      });
+      if (decodeFails) {
+        expect(second).toMatchObject({ status: "error" });
+      }
+      expect(second.y).toBe(first.y + first.height + 25);
+    },
+  );
 });
