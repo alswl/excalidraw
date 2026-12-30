@@ -2146,6 +2146,9 @@ class App extends React.Component<AppProps, AppState> {
 
     let didUpdate = false;
 
+    if (actionResult.replaceFiles) {
+      this.scene.cancelImageInsertions();
+    }
     let editingTextElement: AppState["editingTextElement"] | null = null;
     if (actionResult.elements) {
       this.scene.replaceAllElements(actionResult.elements);
@@ -3062,8 +3065,9 @@ class App extends React.Component<AppProps, AppState> {
         }
 
         const imageElement = this.createImageElement({ sceneX, sceneY });
-        this.insertImageElement(imageElement, file);
-        this.initializeImageDimensions(imageElement);
+        this.insertImageElement(imageElement, file, {
+          initializePlaceholder: true,
+        });
         this.setState({
           selectedElementIds: makeNextSelectedElementIds(
             {
@@ -3940,6 +3944,12 @@ class App extends React.Component<AppProps, AppState> {
       }
 
       if (sceneData.appState) {
+        if (
+          "isLoading" in sceneData.appState &&
+          sceneData.appState.isLoading === true
+        ) {
+          this.scene.cancelImageInsertions();
+        }
         this.setState(sceneData.appState);
       }
 
@@ -9715,11 +9725,13 @@ class App extends React.Component<AppProps, AppState> {
 
   private initializeImage = async ({
     imageFile,
-    imageElement: _imageElement,
+    imageElement: original,
+    insertion,
     showCursorImagePreview = false,
   }: {
     imageFile: File;
     imageElement: ExcalidrawImageElement;
+    insertion: ReturnType<Scene["trackImageInsertion"]>;
     showCursorImagePreview?: boolean;
   }) => {
     // at this point this should be guaranteed image file, but we do this check
@@ -9729,7 +9741,7 @@ class App extends React.Component<AppProps, AppState> {
     }
     const mimeType = imageFile.type;
 
-    setCursor(this.interactiveCanvas, "wait");
+    const { x, y, width, height, crop } = original;
 
     if (mimeType === MIME_TYPES.svg) {
       try {
@@ -9778,64 +9790,69 @@ class App extends React.Component<AppProps, AppState> {
       }
     }
 
-    if (showCursorImagePreview) {
+    if (showCursorImagePreview && insertion.getElement()) {
       const dataURL = this.files[fileId]?.dataURL;
       // optimization so that we don't unnecessarily resize the original
       // full-size file for cursor preview
       // (it's much faster to convert the resized dataURL to File)
       const resizedFile = dataURL && dataURLToFile(dataURL);
 
-      this.setImagePreviewCursor(resizedFile || imageFile);
+      this.setImagePreviewCursor(resizedFile || imageFile, original.id);
     }
 
     const dataURL =
       this.files[fileId]?.dataURL || (await getDataURL(imageFile));
 
+    // Reconciliation can replace the original object while preparing a file.
+    // Publish the binding and bytes together on the current insertion.
+    const current = insertion.getElement();
+    if (!current) {
+      return null;
+    }
+    const now = Date.now();
+    this.addMissingFiles([
+      { mimeType, id: fileId, dataURL, created: now, lastRetrieved: now },
+    ]);
+    insertion.bind(fileId);
     const imageElement = mutateElement(
-      _imageElement,
-      {
-        fileId,
-      },
+      current,
+      { fileId },
       false,
     ) as NonDeleted<InitializedExcalidrawImageElement>;
+    this.scene.triggerUpdate();
 
-    return new Promise<NonDeleted<InitializedExcalidrawImageElement>>(
-      async (resolve, reject) => {
-        try {
-          this.addMissingFiles([
-            {
-              mimeType,
-              id: fileId,
-              dataURL,
-              created: Date.now(),
-              lastRetrieved: Date.now(),
-            },
-          ]);
-          const cachedImageData = this.imageCache.get(fileId);
-          if (!cachedImageData) {
-            this.addNewImagesToImageCache();
-            await this.updateImageCache([imageElement]);
-          }
-          if (cachedImageData?.image instanceof Promise) {
-            await cachedImageData.image;
-          }
-          if (
-            this.state.pendingImageElementId !== imageElement.id &&
-            this.state.newElement?.id !== imageElement.id
-          ) {
-            this.initializeImageDimensions(imageElement, true);
-          }
-          resolve(imageElement);
-        } catch (error: any) {
-          console.error(error);
-          reject(new Error(t("errors.imageInsertError")));
-        } finally {
-          if (!showCursorImagePreview) {
-            resetCursor(this.interactiveCanvas);
-          }
-        }
-      },
-    );
+    try {
+      const cached = this.imageCache.get(fileId);
+      if (cached) {
+        await cached.image;
+      } else {
+        await this.updateImageCache(
+          [imageElement],
+          this.files,
+          insertion.getElement,
+        );
+      }
+    } catch (error: any) {
+      console.error(error);
+      throw new Error(t("errors.imageInsertError"));
+    }
+
+    const live = insertion.getElement();
+    if (!isInitializedImageElement(live)) {
+      return null;
+    }
+    if (
+      live.x === x &&
+      live.y === y &&
+      live.width === width &&
+      live.height === height &&
+      live.crop === crop &&
+      this.state.pendingImageElementId !== live.id &&
+      this.state.newElement?.id !== live.id
+    ) {
+      this.initializeImageDimensions(live, true);
+    }
+    return live;
   };
 
   /**
@@ -9844,7 +9861,13 @@ class App extends React.Component<AppProps, AppState> {
   insertImageElement = async (
     imageElement: ExcalidrawImageElement,
     imageFile: File,
-    showCursorImagePreview?: boolean,
+    {
+      showCursorImagePreview,
+      initializePlaceholder,
+    }: {
+      showCursorImagePreview?: boolean;
+      initializePlaceholder?: boolean;
+    } = {},
   ) => {
     // we should be handling all cases upstream, but in case we forget to handle
     // a future case, let's throw here
@@ -9853,16 +9876,26 @@ class App extends React.Component<AppProps, AppState> {
       return;
     }
 
+    const insertion = this.scene.trackImageInsertion(imageElement.id);
     this.scene.insertElement(imageElement);
+    if (initializePlaceholder) {
+      this.initializeImageDimensions(imageElement);
+    }
+    setCursor(this.interactiveCanvas, "wait");
 
     try {
       return await this.initializeImage({
         imageFile,
         imageElement,
+        insertion,
         showCursorImagePreview,
       });
     } catch (error: any) {
-      mutateElement(imageElement, {
+      const current = insertion.getElement();
+      if (!current) {
+        return null;
+      }
+      mutateElement(current, {
         isDeleted: true,
       });
       this.actionManager.executeAction(actionFinalize);
@@ -9870,10 +9903,15 @@ class App extends React.Component<AppProps, AppState> {
         errorMessage: error.message || t("errors.imageInsertError"),
       });
       return null;
+    } finally {
+      insertion.finish();
+      if (!showCursorImagePreview) {
+        resetCursor(this.interactiveCanvas);
+      }
     }
   };
 
-  private setImagePreviewCursor = async (imageFile: File) => {
+  private setImagePreviewCursor = async (imageFile: File, imageId: string) => {
     // mustn't be larger than 128 px
     // https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_Basic_User_Interface/Using_URL_values_for_the_cursor_property
     const cursorImageSizePx = 96;
@@ -9915,7 +9953,7 @@ class App extends React.Component<AppProps, AppState> {
       previewDataURL = canvas.toDataURL(MIME_TYPES.svg) as DataURL;
     }
 
-    if (this.state.pendingImageElementId) {
+    if (this.state.pendingImageElementId === imageId) {
       setCursor(this.interactiveCanvas, `url(${previewDataURL}) 4 4, auto`);
     }
   };
@@ -9948,8 +9986,9 @@ class App extends React.Component<AppProps, AppState> {
       });
 
       if (insertOnCanvasDirectly) {
-        this.insertImageElement(imageElement, imageFile);
-        this.initializeImageDimensions(imageElement);
+        this.insertImageElement(imageElement, imageFile, {
+          initializePlaceholder: true,
+        });
         this.setState(
           {
             selectedElementIds: makeNextSelectedElementIds(
@@ -9967,11 +10006,9 @@ class App extends React.Component<AppProps, AppState> {
             pendingImageElementId: imageElement.id,
           },
           () => {
-            this.insertImageElement(
-              imageElement,
-              imageFile,
-              /* showCursorImagePreview */ true,
-            );
+            this.insertImageElement(imageElement, imageFile, {
+              showCursorImagePreview: true,
+            });
           },
         );
       }
@@ -10057,6 +10094,9 @@ class App extends React.Component<AppProps, AppState> {
   private updateImageCache = async (
     elements: readonly InitializedExcalidrawImageElement[],
     files = this.files,
+    getInsertionElement?: ReturnType<
+      Scene["trackImageInsertion"]
+    >["getElement"],
   ) => {
     const { updatedFiles, erroredFiles } = await _updateImageCache({
       imageCache: this.imageCache,
@@ -10071,11 +10111,16 @@ class App extends React.Component<AppProps, AppState> {
       }
     }
     if (erroredFiles.size) {
+      const insertionElement = getInsertionElement?.();
+      if (getInsertionElement && !insertionElement) {
+        return { updatedFiles, erroredFiles };
+      }
       this.scene.replaceAllElements(
         this.scene.getElementsIncludingDeleted().map((element) => {
           if (
             isInitializedImageElement(element) &&
-            erroredFiles.has(element.fileId)
+            erroredFiles.has(element.fileId) &&
+            (!getInsertionElement || element === insertionElement)
           ) {
             return newElementWith(element, {
               status: "error",
@@ -10286,8 +10331,9 @@ class App extends React.Component<AppProps, AppState> {
         // ---------------------------------------------------------------------
 
         const imageElement = this.createImageElement({ sceneX, sceneY });
-        this.insertImageElement(imageElement, file);
-        this.initializeImageDimensions(imageElement);
+        this.insertImageElement(imageElement, file, {
+          initializePlaceholder: true,
+        });
         this.setState({
           selectedElementIds: makeNextSelectedElementIds(
             { [imageElement.id]: true },

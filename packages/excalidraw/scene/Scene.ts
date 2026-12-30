@@ -1,6 +1,7 @@
 import throttle from "lodash.throttle";
 import type {
   ExcalidrawElement,
+  FileId,
   NonDeletedExcalidrawElement,
   NonDeleted,
   ExcalidrawFrameLikeElement,
@@ -12,7 +13,7 @@ import type {
 } from "../element/types";
 import { isNonDeletedElement } from "../element";
 import type { LinearElementEditor } from "../element/linearElementEditor";
-import { isFrameLikeElement } from "../element/typeChecks";
+import { isFrameLikeElement, isImageElement } from "../element/typeChecks";
 import { getSelectedElements } from "./selection";
 import type { AppState } from "../types";
 import type { Assert, SameType } from "../utility-types";
@@ -140,6 +141,7 @@ class Scene {
   // ---------------------------------------------------------------------------
 
   private callbacks: Set<SceneStateCallback> = new Set();
+  private imageInsertions = new Map<string, { fileId: FileId | null }>();
 
   private nonDeletedElements: readonly Ordered<NonDeletedExcalidrawElement>[] =
     [];
@@ -315,7 +317,42 @@ class Scene {
     this.triggerUpdate();
   }
 
+  private getInsertionImage(id: string, fileId: FileId | null) {
+    const element = this.getNonDeletedElement(id);
+    return isImageElement(element) && element.fileId === fileId
+      ? element
+      : null;
+  }
+
+  trackImageInsertion(id: string) {
+    const insertion: { fileId: FileId | null } = { fileId: null };
+    this.imageInsertions.set(id, insertion);
+    return {
+      getElement: () =>
+        this.imageInsertions.get(id) === insertion
+          ? this.getInsertionImage(id, insertion.fileId)
+          : null,
+      bind: (fileId: FileId) => {
+        insertion.fileId = fileId;
+      },
+      finish: () => {
+        if (this.imageInsertions.get(id) === insertion) {
+          this.imageInsertions.delete(id);
+        }
+      },
+    };
+  }
+
+  cancelImageInsertions() {
+    this.imageInsertions.clear();
+  }
+
   triggerUpdate() {
+    for (const [id, { fileId }] of this.imageInsertions) {
+      if (!this.getInsertionImage(id, fileId)) {
+        this.imageInsertions.delete(id);
+      }
+    }
     this.sceneNonce = randomInteger();
 
     for (const callback of Array.from(this.callbacks)) {
@@ -339,6 +376,7 @@ class Scene {
   }
 
   destroy() {
+    this.cancelImageInsertions();
     this.elements = [];
     this.nonDeletedElements = [];
     this.nonDeletedFramesLikes = [];

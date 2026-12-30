@@ -1,5 +1,14 @@
 import { vi } from "vitest";
-import { act, render, waitFor } from "@excalidraw/excalidraw/tests/test-utils";
+import {
+  act,
+  GlobalTestState,
+  render,
+  waitFor,
+} from "@excalidraw/excalidraw/tests/test-utils";
+import { createPasteEvent } from "@excalidraw/excalidraw/clipboard";
+import * as blob from "@excalidraw/excalidraw/data/blob";
+import type { FileId } from "@excalidraw/excalidraw/element/types";
+import { resolvablePromise } from "@excalidraw/excalidraw/utils";
 import ExcalidrawApp from "../App";
 import { API } from "@excalidraw/excalidraw/tests/helpers/api";
 import { syncInvalidIndices } from "@excalidraw/excalidraw/fractionalIndex";
@@ -245,5 +254,164 @@ describe("collaboration", () => {
         expect.objectContaining({ id: "B", isDeleted: true, x: 100 }),
       ]);
     });
+  });
+});
+
+describe("image insertion during collaboration", () => {
+  const fileId = "fixture-image" as FileId;
+  const elementFromPoint = Object.getOwnPropertyDescriptor(
+    document,
+    "elementFromPoint",
+  );
+
+  const startPaste = async () => {
+    await render(<ExcalidrawApp />);
+    act(() => {
+      void window.collab.startCollaboration(null);
+    });
+    await waitFor(() => expect(window.collab.getActiveRoomLink()).toBeTruthy());
+
+    Object.assign(document, { elementFromPoint: () => GlobalTestState.canvas });
+    vi.spyOn(blob, "resizeImageFile").mockImplementation(async (file) => file);
+    const image = document.createElement("img");
+    Object.defineProperties(image, {
+      naturalWidth: { value: 12 },
+      naturalHeight: { value: 8 },
+    });
+    h.app.imageCache.set(fileId, { image, mimeType: "image/png" });
+    const id = resolvablePromise<FileId>();
+    const generateId = vi
+      .spyOn(blob, "generateIdFromFile")
+      .mockReturnValueOnce(id);
+    const insert = vi.spyOn(h.app, "insertImageElement");
+    const png = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+
+    act(() => {
+      document.dispatchEvent(createPasteEvent({ files: [png] }));
+    });
+    await waitFor(() => expect(generateId).toHaveBeenCalled());
+    const [original] = insert.mock.calls[0];
+    const finish = async () => {
+      await act(async () => {
+        id.resolve(fileId);
+        await insert.mock.results[0].value;
+      });
+    };
+    return { original, finish, releaseID: () => id.resolve(fileId) };
+  };
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    if (elementFromPoint) {
+      Object.defineProperty(document, "elementFromPoint", elementFromPoint);
+    } else {
+      Reflect.deleteProperty(document, "elementFromPoint");
+    }
+    window.history.replaceState({}, "", "/");
+  });
+
+  it("completes the current image after a room snapshot replaces its object", async () => {
+    const { original, finish } = await startPaste();
+    const current = newElementWith(original, {
+      x: 137,
+      width: 170,
+      opacity: 42,
+    });
+    API.updateScene({
+      elements: [current],
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+    expect(h.app.scene.getElement(original.id)).toBe(current);
+    expect(current.fileId).toBeNull();
+
+    const onChange = vi.fn();
+    const unsubscribe = h.app.onChangeEmitter.on(onChange);
+    await finish();
+    unsubscribe();
+
+    expect(onChange).toHaveBeenCalledWith(
+      expect.arrayContaining([
+        expect.objectContaining({ id: original.id, fileId }),
+      ]),
+      expect.anything(),
+      expect.objectContaining({ [fileId]: expect.anything() }),
+    );
+    expect(h.app.scene.getElement(original.id)).toMatchObject({
+      fileId,
+      x: 137,
+      width: 170,
+      opacity: 42,
+    });
+    expect(h.app.files[fileId].dataURL).toMatch(/^data:image\/png;base64,/);
+    expect(original.fileId).toBeNull();
+  });
+
+  it.each([
+    "deleted",
+    "rebound",
+    "replaced scene",
+    "loading scene",
+    "left room",
+  ] as const)(
+    "does not publish a pending paste after the image is %s",
+    async (change) => {
+      const { original, finish } = await startPaste();
+      if (change === "deleted") {
+        API.updateScene({
+          elements: [newElementWith(original, { isDeleted: true })],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+      } else if (change === "rebound") {
+        API.updateScene({
+          elements: [
+            newElementWith(original, { fileId: "other-file" as FileId }),
+          ],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+      } else if (change === "replaced scene") {
+        act(() => h.app.scene.replaceAllElements([]));
+        // A new document can restore the same ID. It is not the old paste.
+        API.updateScene({
+          elements: [{ ...original }],
+          captureUpdate: CaptureUpdateAction.NEVER,
+        });
+      } else if (change === "loading scene") {
+        API.updateScene({
+          appState: { isLoading: true },
+          elements: [{ ...original }],
+        });
+      } else {
+        act(() => window.collab.stopCollaboration(false));
+        expect(window.collab.isCollaborating()).toBe(false);
+      }
+      const before = { ...h.app.scene.getElement(original.id) };
+
+      await finish();
+
+      expect(h.app.scene.getElement(original.id)).toEqual(before);
+      expect(h.app.files[fileId]).toBeUndefined();
+      expect(original.fileId).toBeNull();
+    },
+  );
+
+  it("leaves the last room geometry alone when decoding finishes after Stop", async () => {
+    const { original, finish, releaseID } = await startPaste();
+    const cached = h.app.imageCache.get(fileId)!;
+    const decoded = resolvablePromise<HTMLImageElement>();
+    h.app.imageCache.set(fileId, { ...cached, image: decoded });
+
+    await act(async () => {
+      releaseID();
+    });
+    await waitFor(() =>
+      expect(h.app.scene.getElement(original.id)).toMatchObject({ fileId }),
+    );
+    act(() => window.collab.stopCollaboration(false));
+    const before = { ...h.app.scene.getElement(original.id) };
+
+    decoded.resolve(await cached.image);
+    await finish();
+
+    expect(h.app.scene.getElement(original.id)).toEqual(before);
   });
 });

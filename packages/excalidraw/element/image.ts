@@ -61,7 +61,9 @@ export const updateImageCache = async ({
 
               const image = await imagePromise;
 
-              imageCache.set(fileId, { ...data, image });
+              if (imageCache.get(fileId) === data) {
+                imageCache.set(fileId, { ...data, image });
+              }
             } catch (error: any) {
               erroredFiles.set(fileId, true);
             }
