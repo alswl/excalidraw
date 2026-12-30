@@ -3382,7 +3382,7 @@ class App extends React.Component<AppProps, AppState> {
         }),
       );
       let y = sceneY;
-      let firstImageYOffsetDone = false;
+      let hasPlacedImage = false;
       const nextSelectedIds: Record<ExcalidrawElement["id"], true> = {};
       for (const response of responses) {
         if (response.file) {
@@ -3391,23 +3391,21 @@ class App extends React.Component<AppProps, AppState> {
             sceneY: y,
           });
 
-          const initializedImageElement = await this.insertImageElement(
+          const initialized = await this.insertImageElement(
             imageElement,
             response.file,
+            { alignTop: hasPlacedImage },
           );
-          if (initializedImageElement) {
-            // vertically center first image in the batch
-            if (!firstImageYOffsetDone) {
-              firstImageYOffsetDone = true;
-              y -= initializedImageElement.height / 2;
-            }
-            // hack to reset the `y` coord because we vertically center during
-            // insertImageElement
-            mutateElement(initializedImageElement, { y }, false);
-
-            y = imageElement.y + imageElement.height + 25;
-
-            nextSelectedIds[imageElement.id] = true;
+          const current = initialized
+            ? this.scene.getNonDeletedElement(initialized.id)
+            : null;
+          if (
+            isInitializedImageElement(current) &&
+            current.fileId === initialized?.fileId
+          ) {
+            hasPlacedImage = true;
+            y = current.y + current.height + 25;
+            nextSelectedIds[current.id] = true;
           }
         }
       }
@@ -9013,9 +9011,15 @@ class App extends React.Component<AppProps, AppState> {
         return;
       }
       if (isImageElement(newElement)) {
-        const imageElement = newElement;
+        const imageElement = this.scene.getNonDeletedElement(newElement.id);
+        if (!isImageElement(imageElement)) {
+          this.actionManager.executeAction(actionFinalize);
+          return;
+        }
         try {
-          this.initializeImageDimensions(imageElement);
+          if (this.initializeImageDimensions(imageElement)) {
+            this.scene.recordImagePlaceholder(imageElement);
+          }
           this.setState(
             {
               selectedElementIds: makeNextSelectedElementIds(
@@ -9727,11 +9731,13 @@ class App extends React.Component<AppProps, AppState> {
     imageFile,
     imageElement: original,
     insertion,
+    alignTop,
     showCursorImagePreview = false,
   }: {
     imageFile: File;
     imageElement: ExcalidrawImageElement;
     insertion: ReturnType<Scene["trackImageInsertion"]>;
+    alignTop?: boolean;
     showCursorImagePreview?: boolean;
   }) => {
     // at this point this should be guaranteed image file, but we do this check
@@ -9742,6 +9748,7 @@ class App extends React.Component<AppProps, AppState> {
     const mimeType = imageFile.type;
 
     const { x, y, width, height, crop } = original;
+    const initialGeometry = { x, y, width, height, crop };
 
     if (mimeType === MIME_TYPES.svg) {
       try {
@@ -9821,8 +9828,8 @@ class App extends React.Component<AppProps, AppState> {
     ) as NonDeleted<InitializedExcalidrawImageElement>;
     this.scene.triggerUpdate();
 
+    const cached = this.imageCache.get(fileId);
     try {
-      const cached = this.imageCache.get(fileId);
       if (cached) {
         await cached.image;
       } else {
@@ -9841,16 +9848,29 @@ class App extends React.Component<AppProps, AppState> {
     if (!isInitializedImageElement(live)) {
       return null;
     }
+    const decoded = this.imageCache.get(fileId)?.image;
+    const needsRedraw =
+      (!cached || cached.image instanceof Promise) &&
+      decoded &&
+      !(decoded instanceof Promise);
+    if (needsRedraw) {
+      ShapeCache.delete(live);
+    }
+    const geometry = insertion.getPlaceholder() ?? initialGeometry;
+    const version = live.version;
     if (
-      live.x === x &&
-      live.y === y &&
-      live.width === width &&
-      live.height === height &&
-      live.crop === crop &&
+      live.x === geometry.x &&
+      live.y === geometry.y &&
+      live.width === geometry.width &&
+      live.height === geometry.height &&
+      live.crop === geometry.crop &&
       this.state.pendingImageElementId !== live.id &&
       this.state.newElement?.id !== live.id
     ) {
-      this.initializeImageDimensions(live, true);
+      this.initializeImageDimensions(live, true, alignTop);
+    }
+    if (needsRedraw && live.version === version) {
+      this.scene.triggerUpdate();
     }
     return live;
   };
@@ -9864,9 +9884,11 @@ class App extends React.Component<AppProps, AppState> {
     {
       showCursorImagePreview,
       initializePlaceholder,
+      alignTop,
     }: {
       showCursorImagePreview?: boolean;
       initializePlaceholder?: boolean;
+      alignTop?: boolean;
     } = {},
   ) => {
     // we should be handling all cases upstream, but in case we forget to handle
@@ -9888,6 +9910,7 @@ class App extends React.Component<AppProps, AppState> {
         imageFile,
         imageElement,
         insertion,
+        alignTop,
         showCursorImagePreview,
       });
     } catch (error: any) {
@@ -10034,6 +10057,7 @@ class App extends React.Component<AppProps, AppState> {
   initializeImageDimensions = (
     imageElement: ExcalidrawImageElement,
     forceNaturalSize = false,
+    alignTop = false,
   ) => {
     const image =
       isInitializedImageElement(imageElement) &&
@@ -10051,9 +10075,10 @@ class App extends React.Component<AppProps, AppState> {
           width: placeholderSize,
           height: placeholderSize,
         });
+        return true;
       }
 
-      return;
+      return false;
     }
 
     if (
@@ -10077,7 +10102,9 @@ class App extends React.Component<AppProps, AppState> {
       // add current imageElement width/height to account for previous centering
       // of the placeholder image
       const x = imageElement.x + imageElement.width / 2 - width / 2;
-      const y = imageElement.y + imageElement.height / 2 - height / 2;
+      const y = alignTop
+        ? imageElement.y
+        : imageElement.y + imageElement.height / 2 - height / 2;
 
       mutateElement(imageElement, {
         x,

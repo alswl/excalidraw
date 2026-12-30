@@ -1,6 +1,7 @@
 import throttle from "lodash.throttle";
 import type {
   ExcalidrawElement,
+  ExcalidrawImageElement,
   FileId,
   NonDeletedExcalidrawElement,
   NonDeleted,
@@ -30,6 +31,14 @@ import { getElementsInGroup } from "../groups";
 
 type ElementIdKey = InstanceType<typeof LinearElementEditor>["elementId"];
 type ElementKey = ExcalidrawElement | ElementIdKey;
+
+type ImageInsertion = {
+  fileId: FileId | null;
+  placeholder?: Pick<
+    ExcalidrawImageElement,
+    "x" | "y" | "width" | "height" | "crop"
+  >;
+};
 
 type SceneStateCallback = () => void;
 type SceneStateCallbackRemover = () => void;
@@ -141,7 +150,7 @@ class Scene {
   // ---------------------------------------------------------------------------
 
   private callbacks: Set<SceneStateCallback> = new Set();
-  private imageInsertions = new Map<string, { fileId: FileId | null }>();
+  private imageInsertions = new Map<string, ImageInsertion>();
 
   private nonDeletedElements: readonly Ordered<NonDeletedExcalidrawElement>[] =
     [];
@@ -325,13 +334,14 @@ class Scene {
   }
 
   trackImageInsertion(id: string) {
-    const insertion: { fileId: FileId | null } = { fileId: null };
+    const insertion: ImageInsertion = { fileId: null };
     this.imageInsertions.set(id, insertion);
     return {
       getElement: () =>
         this.imageInsertions.get(id) === insertion
           ? this.getInsertionImage(id, insertion.fileId)
           : null,
+      getPlaceholder: () => insertion.placeholder,
       bind: (fileId: FileId) => {
         insertion.fileId = fileId;
       },
@@ -341,6 +351,17 @@ class Scene {
         }
       },
     };
+  }
+
+  recordImagePlaceholder(element: ExcalidrawImageElement) {
+    const insertion = this.imageInsertions.get(element.id);
+    if (
+      insertion &&
+      this.getInsertionImage(element.id, insertion.fileId) === element
+    ) {
+      const { x, y, width, height, crop } = element;
+      insertion.placeholder = { x, y, width, height, crop };
+    }
   }
 
   cancelImageInsertions() {

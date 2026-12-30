@@ -6,6 +6,9 @@ import {
   waitFor,
 } from "@excalidraw/excalidraw/tests/test-utils";
 import { createPasteEvent } from "@excalidraw/excalidraw/clipboard";
+import { Pointer } from "@excalidraw/excalidraw/tests/helpers/ui";
+import { ShapeCache } from "@excalidraw/excalidraw/scene/ShapeCache";
+import * as filesystem from "@excalidraw/excalidraw/data/filesystem";
 import * as blob from "@excalidraw/excalidraw/data/blob";
 import type { FileId } from "@excalidraw/excalidraw/element/types";
 import { resolvablePromise } from "@excalidraw/excalidraw/utils";
@@ -264,8 +267,17 @@ describe("image insertion during collaboration", () => {
     "elementFromPoint",
   );
 
-  const startPaste = async () => {
-    await render(<ExcalidrawApp />);
+  const decodedImage = () => {
+    const image = document.createElement("img");
+    Object.defineProperties(image, {
+      naturalWidth: { value: 12 },
+      naturalHeight: { value: 8 },
+    });
+    return image;
+  };
+
+  const startPaste = async (cache = true) => {
+    await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
     act(() => {
       void window.collab.startCollaboration(null);
     });
@@ -273,12 +285,12 @@ describe("image insertion during collaboration", () => {
 
     Object.assign(document, { elementFromPoint: () => GlobalTestState.canvas });
     vi.spyOn(blob, "resizeImageFile").mockImplementation(async (file) => file);
-    const image = document.createElement("img");
-    Object.defineProperties(image, {
-      naturalWidth: { value: 12 },
-      naturalHeight: { value: 8 },
-    });
-    h.app.imageCache.set(fileId, { image, mimeType: "image/png" });
+    if (cache) {
+      h.app.imageCache.set(fileId, {
+        image: decodedImage(),
+        mimeType: "image/png",
+      });
+    }
     const id = resolvablePromise<FileId>();
     const generateId = vi
       .spyOn(blob, "generateIdFromFile")
@@ -302,6 +314,7 @@ describe("image insertion during collaboration", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllGlobals();
     if (elementFromPoint) {
       Object.defineProperty(document, "elementFromPoint", elementFromPoint);
     } else {
@@ -414,4 +427,152 @@ describe("image insertion during collaboration", () => {
 
     expect(h.app.scene.getElement(original.id)).toEqual(before);
   });
+
+  it("redraws the current image when an uncached decode finishes after replacement", async () => {
+    const image = decodedImage();
+    vi.stubGlobal(
+      "Image",
+      class {
+        constructor() {
+          return image;
+        }
+      },
+    );
+    const { original, finish, releaseID } = await startPaste(false);
+    await act(async () => {
+      releaseID();
+    });
+    await waitFor(() =>
+      expect(h.app.imageCache.get(fileId)?.image).toBeInstanceOf(Promise),
+    );
+    const current = newElementWith(original, { width: 173 });
+    API.updateScene({
+      elements: [current],
+      captureUpdate: CaptureUpdateAction.NEVER,
+    });
+    const invalidate = vi.spyOn(ShapeCache, "delete");
+    const redraw = vi.spyOn(h.app.scene, "triggerUpdate");
+
+    await act(async () => {
+      image.dispatchEvent(new Event("load"));
+      await finish();
+    });
+
+    expect(h.app.scene.getElement(original.id)).toBe(current);
+    expect(current.width).toBe(173);
+    expect(invalidate).toHaveBeenCalledWith(current);
+    expect(redraw).toHaveBeenCalled();
+  });
+
+  it.each(["click", "drag", "move after click"] as const)(
+    "finishes the image tool's %s placement when decode is delayed",
+    async (placement) => {
+      await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
+      API.setAppState({ height: 600 });
+      const png = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+      vi.spyOn(filesystem, "fileOpen").mockResolvedValue(png);
+      vi.spyOn(blob, "generateIdFromFile").mockResolvedValue(fileId);
+      vi.spyOn(blob, "resizeImageFile").mockImplementation(
+        async (file) => file,
+      );
+      const decoded = resolvablePromise<HTMLImageElement>();
+      h.app.imageCache.set(fileId, { image: decoded, mimeType: "image/png" });
+      const insert = vi.spyOn(h.app, "insertImageElement");
+      act(() => h.app.setActiveTool({ type: "image" }));
+      await waitFor(() =>
+        expect(h.app.scene.getNonDeletedElements()[0]).toMatchObject({
+          fileId,
+        }),
+      );
+      const pointer = new Pointer("mouse");
+      pointer.downAt(170, 180);
+      if (placement === "drag") {
+        pointer.moveTo(330, 290);
+      }
+      pointer.upAt();
+      const original = h.app.scene.getNonDeletedElements()[0];
+      if (placement === "move after click") {
+        API.updateScene({ elements: [newElementWith(original, { x: 337 })] });
+      }
+      const { x, y, width, height } = h.app.scene.getElement(original.id)!;
+
+      await act(async () => {
+        const image = decodedImage();
+        h.app.imageCache.set(fileId, { image, mimeType: "image/png" });
+        decoded.resolve(image);
+        await insert.mock.results[0].value;
+      });
+
+      const live = h.app.scene.getElement(original.id)!;
+      if (placement === "click") {
+        expect(live.width / live.height).toBeCloseTo(12 / 8);
+        expect(live.x + live.width / 2).toBeCloseTo(x + width / 2);
+        expect(live.y + live.height / 2).toBeCloseTo(y + height / 2);
+      } else {
+        expect(live).toMatchObject({ x, y, width, height });
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "stacks two HTML images after replacement (concurrent move: %s)",
+    async (moved) => {
+      await render(<ExcalidrawApp />, { localStorageData: { elements: [] } });
+      Object.assign(document, {
+        elementFromPoint: () => GlobalTestState.canvas,
+      });
+      API.setAppState({ height: 600 });
+      const png = await API.loadFile("./fixtures/smiley_embedded_v2.png");
+      vi.spyOn(blob, "ImageURLToFile").mockResolvedValue(png);
+      vi.spyOn(blob, "resizeImageFile").mockImplementation(
+        async (file) => file,
+      );
+      const id = resolvablePromise<FileId>();
+      const generateId = vi
+        .spyOn(blob, "generateIdFromFile")
+        .mockReturnValueOnce(id)
+        .mockResolvedValue(fileId);
+      h.app.imageCache.set(fileId, {
+        image: decodedImage(),
+        mimeType: "image/png",
+      });
+      const pointer = new Pointer("mouse");
+      pointer.moveTo(170, 180);
+      const insert = vi.spyOn(h.app, "insertImageElement");
+      h.app.pasteFromClipboard(
+        createPasteEvent({
+          types: {
+            "text/html":
+              '<img src="https://example.invalid/one.png"><img src="https://example.invalid/two.png">',
+          },
+        }),
+      );
+      await waitFor(() => expect(generateId).toHaveBeenCalledTimes(1));
+      const original = h.app.scene.getNonDeletedElements()[0];
+      const current = newElementWith(
+        original,
+        moved ? { x: 300, y: 400, width: 120, height: 80 } : {},
+        true,
+      );
+      API.updateScene({
+        elements: [current],
+        captureUpdate: CaptureUpdateAction.NEVER,
+      });
+      await act(async () => {
+        id.resolve(fileId);
+      });
+      await waitFor(() => expect(insert).toHaveBeenCalledTimes(2));
+      await act(async () => {
+        await insert.mock.results[1].value;
+      });
+
+      const [first, second] = h.app.scene.getNonDeletedElements();
+      expect(first).toMatchObject({ fileId });
+      expect(second).toMatchObject({ fileId });
+      if (moved) {
+        expect(first).toMatchObject({ x: 300, y: 400, width: 120, height: 80 });
+      }
+      expect(second.y).toBe(first.y + first.height + 25);
+    },
+  );
 });
