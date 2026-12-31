@@ -187,10 +187,18 @@ export const saveFilesToHttpStorage = async ({
       try {
         const payloadBlob = new Blob([buffer]);
         const payload = await new Response(payloadBlob).arrayBuffer();
-        await fetch(`${HTTP_STORAGE_BACKEND_URL}/files/${id}`, {
-          method: "PUT",
-          body: payload,
-        });
+        const response = await fetch(
+          `${HTTP_STORAGE_BACKEND_URL}/files/${id}`,
+          {
+            method: "PUT",
+            body: payload,
+          },
+        );
+
+        if (!response.ok) {
+          throw new Error(`File upload failed: HTTP ${response.status}`);
+        }
+
         savedFiles.push(id);
       } catch (error: any) {
         erroredFiles.push(id);

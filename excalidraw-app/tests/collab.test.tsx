@@ -24,16 +24,16 @@ Object.defineProperty(window, "crypto", {
 
 vi.mock("../../excalidraw-app/data/firebase.ts", () => {
   const loadFromFirebase = async () => null;
-  const saveToFirebase = () => {};
+  const saveToFirebase = async () => null;
   const isSavedToFirebase = () => true;
   const saveSceneToFirebaseForMigration = () => {};
   const loadFilesFromFirebase = async () => ({
     loadedFiles: [],
-    erroredFiles: [],
+    erroredFiles: new Map(),
   });
   const saveFilesToFirebase = async () => ({
-    savedFiles: new Map(),
-    erroredFiles: new Map(),
+    savedFiles: [],
+    erroredFiles: [],
   });
 
   return {
